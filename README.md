@@ -1713,9 +1713,10 @@ class P2PError extends Error {
   readonly userMessage: string;       // safe to render in UI (jargon-free)
   readonly retryable: boolean;        // UI hint
   readonly context: P2PErrorContext;  // flow, chainId, user, orderId, currency, …
-  readonly revertSelector?: string;   // 0x-4-byte, when category === "revert"
+  readonly revertSelector?: string;   // 0x-4-byte selector that was classified (the inner one for CallFailed)
   readonly revertName?: string;       // decoded Solidity name (when registered)
-  readonly revertData?: string;       // full 0x-prefixed revert blob
+  readonly revertData?: string;       // full 0x-prefixed revert blob, as the RPC returned it
+  readonly innerRevertData?: string;  // the revert inside UserProxy's CallFailed(bytes), unwrapped
   readonly hint?: string;             // dev-facing actionable hint (in logs)
   readonly cause?: unknown;           // original thrown value
 }
@@ -1731,10 +1732,10 @@ context so it shows up in Sentry / DataDog without extra wiring.
 |---|---|---|
 | `WALLET_USER_REJECTED` | wallet | User dismissed the wallet prompt (EIP-1193 `4001`, viem `UserRejectedRequestError`). |
 | `WALLET_INSUFFICIENT_FUNDS` | wallet | Wallet balance < tx value + gas. |
-| `REVERT_KNOWN` | revert | On-chain revert whose 4-byte selector is in the registry (decoded name on `err.revertName`). |
+| `REVERT_KNOWN` | revert | On-chain revert whose 4-byte selector is in the registry (decoded name on `err.revertName`). A revert wrapped in UserProxy's `CallFailed(bytes)` is classified by the revert inside it (see below). |
 | `REVERT_UNKNOWN` | revert | On-chain revert with an unrecognized selector — register it to get a friendly message next time. |
 | `NETWORK_RPC_UNREACHABLE` / `NETWORK_TIMEOUT` | network | RPC fetch failed / timed out. |
-| `ROUTING_NO_MERCHANTS` | routing | SDK couldn't pick a circle (replaces internal "No eligible circles" jargon). |
+| `ROUTING_NO_MERCHANTS` | routing | SDK couldn't pick a circle (replaces internal "No eligible circles" jargon), or the Diamond reverted with `NotEnoughEligibleMerchants`, directly or inside `CallFailed`. Not retryable; the revert case also sets `revertSelector` / `revertName`. |
 | `ROUTING_MISSING_INPUTS` | validation | You omitted `circleId` but also didn't pass `subgraphUrl` + `usdcAddress` + an amount (`usdcAmount` or `fiatChargeAmount`). |
 | `SCREENING_API_ERROR` | screening | Fraud-engine returned non-2xx. **Fail-open** — the order still proceeds. |
 | `ENCRYPTION_PREFLIGHT_FAILED` / `ENCRYPTION_FAILED` | encryption | Crypto polyfills missing, or encrypt step failed at ACCEPTED handoff. |
@@ -1800,6 +1801,15 @@ If a revert comes through with an unrecognized selector, the structured log
 line includes the decoded selector + an `https://openchain.xyz/signatures`
 lookup URL so you can identify it and add it to the registry in the next
 release.
+
+**Reverts wrapped in `CallFailed`.** Orders placed through an integrator's
+`UserProxy.execute` revert with `CallFailed(bytes reason)` (`0xa5fa8d2b`),
+whose payload is the Diamond's own revert. The widget unwraps it and looks
+up the inner selector first. If the inner selector isn't in the registry and
+you registered `0xa5fa8d2b` yourself, your entry is used; otherwise the error
+is `REVERT_UNKNOWN` on the inner selector. `err.revertData` keeps the full
+blob the RPC returned, `err.innerRevertData` holds the unwrapped revert, and
+the dev message and structured log name the wrapper.
 
 ### Debugging tools
 
