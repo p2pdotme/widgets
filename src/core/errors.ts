@@ -85,8 +85,13 @@ export interface P2PErrorInput {
   devMessage?: string;
   retryable?: boolean;
   context?: P2PErrorContext;
-  /** 4-byte selector of the revert that was classified: the inner one when it
-   *  was unwrapped from `CallFailed(bytes)` and the wrapper's otherwise. */
+  /**
+   * 4-byte selector the error was classified by, when category=revert. For a
+   * revert wrapped in `CallFailed(bytes)` it is the inner selector, except when
+   * the inner one is unregistered and the host registered CallFailed
+   * (`0xa5fa8d2b`) itself: then it is `0xa5fa8d2b`, and the inner selector is
+   * the first 4 bytes of `innerRevertData`.
+   */
   revertSelector?: string;
   /** Full revert data (0x-prefixed) exactly as the RPC returned it. */
   revertData?: string;
@@ -152,14 +157,6 @@ export interface RevertEntry {
   /** Override retry hint. Defaults to true. */
   retryable?: boolean;
 }
-
-/** `NotEnoughEligibleMerchants()` on the Diamond. */
-const NOT_ENOUGH_ELIGIBLE_MERCHANTS_SELECTOR = "0x5d04ff4c";
-
-/** One message for "no merchant could take this order", whether the SDK found
- *  none or the Diamond reverted with NotEnoughEligibleMerchants. */
-const NO_MERCHANTS_USER_MESSAGE =
-  "All P2P merchants are busy right now. Please try again shortly.";
 
 // Defaults cover the protocol-level selectors host ABIs rarely include:
 // the B2B Gateway custom errors (the post-mortem in
@@ -229,13 +226,11 @@ const DEFAULT_REVERT_REGISTRY: Record<string, RevertEntry> = {
   },
 
   // ── Diamond order-flow (contracts-v4/contracts/libraries/Errors.sol) ──
-  // Classified as ROUTING_NO_MERCHANTS, the same as the SDK's own
-  // "no merchant" result (see `noEligibleMerchantsError`).
-  [NOT_ENOUGH_ELIGIBLE_MERCHANTS_SELECTOR]: {
+  "0x5d04ff4c": {
     name: "NotEnoughEligibleMerchants",
-    userMessage: NO_MERCHANTS_USER_MESSAGE,
+    userMessage:
+      "No P2P merchant can take this order right now. Please try again shortly.",
     hint: "Diamond couldn't assign a merchant — check circle eligibility, merchant approvals, and on-chain limits.",
-    retryable: false,
   },
   "0x4bbac5de": {
     name: "ExchangeNotOperational",
@@ -421,6 +416,13 @@ function unwrapCallFailed(data: string): string {
   return cur;
 }
 
+function unknownSelectorHint(selector: string): string {
+  return (
+    `Decode with \`cast 4byte ${selector}\` or https://openchain.xyz/signatures?function=${selector}. ` +
+    `Then call \`registerRevertSelectors({ "${selector}": { name, userMessage } })\` to add it to the registry.`
+  );
+}
+
 function isUserRejection(err: unknown): boolean {
   for (const node of walkCauseChain(err)) {
     const n = node as any;
@@ -553,25 +555,29 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
 
     if (match) {
       const { entry } = match;
-      const noMerchants = match.selector === NOT_ENOUGH_ELIGIBLE_MERCHANTS_SELECTOR;
-      const devMessage =
-        match.selector === selector
-          ? `${entry.name}()${wrapper} — ${short}`
-          : `${entry.name}() wrapping unregistered revert ${selector} — ${short}`;
+      const wrapperWon = match.selector !== selector;
       return new P2PError({
-        code: noMerchants ? "ROUTING_NO_MERCHANTS" : "REVERT_KNOWN",
-        category: noMerchants ? "routing" : "revert",
+        code: "REVERT_KNOWN",
+        category: "revert",
         userMessage:
           entry.userMessage ??
           `The transaction reverted on-chain (${entry.name}).`,
-        devMessage,
-        retryable: entry.retryable ?? !noMerchants,
+        devMessage: wrapperWon
+          ? `${entry.name}() wrapping unregistered revert ${selector} — ${short}`
+          : `${entry.name}()${wrapper} — ${short}`,
+        retryable: entry.retryable ?? true,
         context: ctx,
         revertSelector: match.selector,
         revertData,
         innerRevertData,
         revertName: entry.name,
-        hint: entry.hint,
+        // The host's wrapper entry can't name the inner revert, so keep the
+        // advice for decoding and registering it.
+        hint: wrapperWon
+          ? [entry.hint, `Inner revert ${selector} is not in the registry. ${unknownSelectorHint(selector)}`]
+              .filter(Boolean)
+              .join(" ")
+          : entry.hint,
         cause: err,
       });
     }
@@ -586,9 +592,7 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
       revertSelector: selector,
       revertData,
       innerRevertData,
-      hint:
-        `Decode with \`cast 4byte ${selector}\` or https://openchain.xyz/signatures?function=${selector}. ` +
-        `Then call \`registerRevertSelectors({ "${selector}": { name, userMessage } })\` to add it to the registry.`,
+      hint: unknownSelectorHint(selector),
       cause: err,
     });
   }
@@ -671,7 +675,7 @@ export function noEligibleMerchantsError(
   return new P2PError({
     code: "ROUTING_NO_MERCHANTS",
     category: "routing",
-    userMessage: NO_MERCHANTS_USER_MESSAGE,
+    userMessage: "No eligible P2P merchants were found to fulfill this transaction.",
     devMessage:
       "SDK placeOrder.prepare returned an Err / no circleId — see cause for the SDK error.",
     retryable: false,

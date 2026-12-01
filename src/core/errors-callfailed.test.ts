@@ -21,35 +21,40 @@ const callFailed = (inner: string) => {
   return CALL_FAILED + word(32) + word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
 };
 
-// ─── NotEnoughEligibleMerchants: one outcome on every path ──────────
+// ─── NotEnoughEligibleMerchants: same outcome wrapped or direct ─────
 
-test("CallFailed(NotEnoughEligibleMerchants) classifies like the SDK's no-merchant error", () => {
+const NO_MERCHANT_MESSAGE = "No P2P merchant can take this order right now. Please try again shortly.";
+
+test("CallFailed(NotEnoughEligibleMerchants) classifies exactly like the direct revert", () => {
   const data = callFailed("0x5d04ff4c");
   const err = {
     name: "EstimateGasExecutionError",
     shortMessage: "Execution reverted for an unknown reason.",
     cause: { cause: { data } },
   };
-  const p = classifyError(err);
-  const sdk = noEligibleMerchantsError({});
-  assert.strictEqual(p.code, "ROUTING_NO_MERCHANTS");
-  assert.strictEqual(p.category, sdk.category);
-  assert.strictEqual(p.retryable, false);
-  assert.strictEqual(p.userMessage, sdk.userMessage);
-  assert.strictEqual(p.revertSelector, "0x5d04ff4c");
-  assert.strictEqual(p.revertName, "NotEnoughEligibleMerchants");
-  assert.strictEqual(p.revertData, data);
-  assert.strictEqual(p.innerRevertData, "0x5d04ff4c");
-  assert.ok(p.message.includes("CallFailed"));
+  const wrapped = classifyError(err);
+  const direct = classifyError({ data: "0x5d04ff4c" });
+  for (const p of [wrapped, direct]) {
+    assert.strictEqual(p.code, "REVERT_KNOWN");
+    assert.strictEqual(p.category, "revert");
+    assert.strictEqual(p.retryable, true);
+    assert.strictEqual(p.userMessage, NO_MERCHANT_MESSAGE);
+    assert.strictEqual(p.revertSelector, "0x5d04ff4c");
+    assert.strictEqual(p.revertName, "NotEnoughEligibleMerchants");
+  }
+  assert.strictEqual(wrapped.revertData, data);
+  assert.strictEqual(wrapped.innerRevertData, "0x5d04ff4c");
+  assert.ok(wrapped.message.includes("CallFailed"));
+  assert.strictEqual(direct.revertData, "0x5d04ff4c");
+  assert.strictEqual(direct.innerRevertData, undefined);
 });
 
-test("a direct NotEnoughEligibleMerchants revert classifies the same way", () => {
-  const p = classifyError({ data: "0x5d04ff4c" });
+test("noEligibleMerchantsError (SDK routing path) is unchanged", () => {
+  const p = noEligibleMerchantsError({});
   assert.strictEqual(p.code, "ROUTING_NO_MERCHANTS");
+  assert.strictEqual(p.category, "routing");
   assert.strictEqual(p.retryable, false);
-  assert.strictEqual(p.userMessage, noEligibleMerchantsError({}).userMessage);
-  assert.strictEqual(p.revertData, "0x5d04ff4c");
-  assert.strictEqual(p.innerRevertData, undefined);
+  assert.strictEqual(p.userMessage, "No eligible P2P merchants were found to fulfill this transaction.");
 });
 
 // ─── Registry lookup order (wrapper not registered) ─────────────────
@@ -108,11 +113,12 @@ test("logP2PError: the structured log carries the full blob and the inner revert
 
 // ─── Host registered the wrapper itself (keep these last) ───────────
 
-test("inner unknown, wrapper registered by the host: the host's entry wins", () => {
+test("inner unknown, wrapper registered by the host: the host's entry wins, the inner hint stays", () => {
   registerRevertSelectors({
     [CALL_FAILED]: {
       name: "CallFailed",
       userMessage: "Your payment didn't go through. Please contact support.",
+      hint: "Proxy call failed.",
       retryable: false,
     },
   });
@@ -126,6 +132,9 @@ test("inner unknown, wrapper registered by the host: the host's entry wins", () 
   assert.strictEqual(p.revertData, data);
   assert.strictEqual(p.innerRevertData, UNREGISTERED);
   assert.ok(p.message.includes(UNREGISTERED));
+  assert.ok(p.hint && p.hint.startsWith("Proxy call failed."));
+  assert.ok(p.hint && p.hint.includes(`cast 4byte ${UNREGISTERED}`));
+  assert.ok(p.hint && p.hint.includes(`registerRevertSelectors({ "${UNREGISTERED}"`));
 });
 
 test("inner registered still beats a host-registered wrapper", () => {
@@ -134,7 +143,21 @@ test("inner registered still beats a host-registered wrapper", () => {
   assert.strictEqual(p.revertName, "B2BIntegratorInactive");
   assert.strictEqual(p.revertSelector, "0xee5603c8");
 
-  const noMerchants = classifyError({ data: callFailed("0x5d04ff4c") });
-  assert.strictEqual(noMerchants.code, "ROUTING_NO_MERCHANTS");
-  assert.strictEqual(noMerchants.retryable, false);
+  const noMerchant = classifyError({ data: callFailed("0x5d04ff4c") });
+  assert.strictEqual(noMerchant.revertName, "NotEnoughEligibleMerchants");
+  assert.strictEqual(noMerchant.revertSelector, "0x5d04ff4c");
+});
+
+test("a host's own entry for NotEnoughEligibleMerchants is used as registered", () => {
+  registerRevertSelectors({
+    "0x5d04ff4c": { name: "NoMerchant", userMessage: "Our merchants are offline.", retryable: false },
+  });
+  for (const data of ["0x5d04ff4c", callFailed("0x5d04ff4c")]) {
+    const p = classifyError({ data });
+    assert.strictEqual(p.code, "REVERT_KNOWN");
+    assert.strictEqual(p.category, "revert");
+    assert.strictEqual(p.revertName, "NoMerchant");
+    assert.strictEqual(p.userMessage, "Our merchants are offline.");
+    assert.strictEqual(p.retryable, false);
+  }
 });
