@@ -546,12 +546,24 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
 
     // The inner revert is the real reason, so it is looked up first. When it
     // isn't registered, a host's own entry for the wrapper still beats
-    // REVERT_UNKNOWN.
+    // REVERT_UNKNOWN. Many built-in entries carry only a name, so when the
+    // host registered the wrapper, its userMessage and retryable fill what
+    // the inner entry leaves out; the inner name and selector stay.
     let match: { selector: string; entry: RevertEntry } | undefined;
     const innerEntry = revertRegistry.get(selector);
     const outerEntry = innerRevertData ? revertRegistry.get(outerSelector) : undefined;
-    if (innerEntry) match = { selector, entry: innerEntry };
-    else if (outerEntry) match = { selector: outerSelector, entry: outerEntry };
+    if (innerEntry) {
+      match = {
+        selector,
+        entry: outerEntry
+          ? {
+              ...innerEntry,
+              userMessage: innerEntry.userMessage ?? outerEntry.userMessage,
+              retryable: innerEntry.retryable ?? outerEntry.retryable,
+            }
+          : innerEntry,
+      };
+    } else if (outerEntry) match = { selector: outerSelector, entry: outerEntry };
 
     if (match) {
       const { entry } = match;

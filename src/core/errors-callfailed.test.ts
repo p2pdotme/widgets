@@ -138,6 +138,9 @@ test("inner unknown, wrapper registered by the host: the host's entry wins, the 
 });
 
 test("inner registered still beats a host-registered wrapper", () => {
+  registerRevertSelectors({
+    [CALL_FAILED]: { name: "CallFailed", userMessage: "Your payment didn't go through.", retryable: false },
+  });
   const p = classifyError({ data: callFailed("0xee5603c8") });
   assert.strictEqual(p.code, "REVERT_KNOWN");
   assert.strictEqual(p.revertName, "B2BIntegratorInactive");
@@ -146,6 +149,30 @@ test("inner registered still beats a host-registered wrapper", () => {
   const noMerchant = classifyError({ data: callFailed("0x5d04ff4c") });
   assert.strictEqual(noMerchant.revertName, "NotEnoughEligibleMerchants");
   assert.strictEqual(noMerchant.revertSelector, "0x5d04ff4c");
+});
+
+test("name-only inner entry takes userMessage and retryable from a host-registered wrapper", () => {
+  const WRAPPER_MESSAGE = "Your payment didn't go through. Please contact support.";
+  registerRevertSelectors({
+    [CALL_FAILED]: { name: "CallFailed", userMessage: WRAPPER_MESSAGE, retryable: false },
+  });
+  // OnlyDiamond is built in with a name and a hint only.
+  const data = callFailed("0x06b3b5a7");
+  const p = classifyError({ data });
+  assert.strictEqual(p.code, "REVERT_KNOWN");
+  assert.strictEqual(p.revertName, "OnlyDiamond");
+  assert.strictEqual(p.revertSelector, "0x06b3b5a7");
+  assert.strictEqual(p.userMessage, WRAPPER_MESSAGE);
+  assert.strictEqual(p.retryable, false);
+  assert.strictEqual(p.hint, "Only the P2P Diamond can call this integrator entry.");
+  assert.strictEqual(p.revertData, data);
+  assert.strictEqual(p.innerRevertData, "0x06b3b5a7");
+
+  // The inner entry's own userMessage still wins where it has one.
+  const upi = classifyError({ data: callFailed("0xaa60ec26") });
+  assert.strictEqual(upi.revertName, "InvalidOrderUpi");
+  assert.strictEqual(upi.userMessage, "Your payment address could not be accepted by the protocol.");
+  assert.strictEqual(upi.retryable, false);
 });
 
 test("a host's own entry for NotEnoughEligibleMerchants is used as registered", () => {
