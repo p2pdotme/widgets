@@ -85,10 +85,21 @@ export interface P2PErrorInput {
   devMessage?: string;
   retryable?: boolean;
   context?: P2PErrorContext;
-  /** Raw 4-byte selector when category=revert. */
+  /**
+   * 4-byte selector the error was classified by, when category=revert. For a
+   * revert wrapped in `CallFailed(bytes)` it is the inner selector, except when
+   * the inner one is unregistered and the host registered CallFailed
+   * (`0xa5fa8d2b`) itself: then it is `0xa5fa8d2b`, and the inner selector is
+   * the first 4 bytes of `innerRevertData`.
+   */
   revertSelector?: string;
-  /** Full revert data (0x-prefixed) when available. */
+  /** Full revert data (0x-prefixed) exactly as the RPC returned it. */
   revertData?: string;
+  /**
+   * The revert UserProxy wrapped in `CallFailed(bytes)`, unwrapped (0x-prefixed).
+   * Set only when `revertData` is that wrapper and its payload is readable.
+   */
+  innerRevertData?: string;
   /** Decoded Solidity name when the selector is registered. */
   revertName?: string;
   /** Free-form actionable hint for the dev log. */
@@ -110,6 +121,7 @@ export class P2PError extends Error {
   readonly context: P2PErrorContext;
   readonly revertSelector?: string;
   readonly revertData?: string;
+  readonly innerRevertData?: string;
   readonly revertName?: string;
   readonly hint?: string;
   // `cause` is in the ES2022 `Error` lib but not all TS lib targets — declare
@@ -125,6 +137,7 @@ export class P2PError extends Error {
     this.context = input.context ?? {};
     this.revertSelector = input.revertSelector;
     this.revertData = input.revertData;
+    this.innerRevertData = input.innerRevertData;
     this.revertName = input.revertName;
     this.hint = input.hint;
     this.cause = input.cause;
@@ -216,8 +229,10 @@ const DEFAULT_REVERT_REGISTRY: Record<string, RevertEntry> = {
   "0x5d04ff4c": {
     name: "NotEnoughEligibleMerchants",
     userMessage:
-      "No eligible P2P merchants were found to fulfill this transaction.",
+      "No P2P merchant can take this order right now. Please try again shortly.",
     hint: "Diamond couldn't assign a merchant — check circle eligibility, merchant approvals, and on-chain limits.",
+    // Explicit, so a host-registered CallFailed entry can't make it non-retryable.
+    retryable: true,
   },
   "0x4bbac5de": {
     name: "ExchangeNotOperational",
@@ -384,6 +399,32 @@ function extractRevertData(err: unknown): string | undefined {
   return undefined;
 }
 
+// `CallFailed(bytes reason)`: the integrator's UserProxy wraps every Diamond
+// revert in it, so the outer selector says nothing on its own. Returns the
+// innermost readable revert, or `data` unchanged when it isn't a wrapper.
+const CALL_FAILED_SELECTOR = "0xa5fa8d2b";
+
+function unwrapCallFailed(data: string): string {
+  let cur = data;
+  while (cur.slice(0, 10).toLowerCase() === CALL_FAILED_SELECTOR) {
+    // ABI-encoded `bytes`: 32-byte offset, then 32-byte length, then the bytes.
+    const body = cur.slice(10);
+    const offset = parseInt(body.slice(0, 64), 16) * 2;
+    const length = parseInt(body.slice(offset, offset + 64), 16) * 2;
+    const inner = body.slice(offset + 64, offset + 64 + length);
+    if (!(length >= 8) || inner.length !== length) break;
+    cur = `0x${inner}`;
+  }
+  return cur;
+}
+
+function unknownSelectorHint(selector: string): string {
+  return (
+    `Decode with \`cast 4byte ${selector}\` or https://openchain.xyz/signatures?function=${selector}. ` +
+    `Then call \`registerRevertSelectors({ "${selector}": { name, userMessage } })\` to add it to the registry.`
+  );
+}
+
 function isUserRejection(err: unknown): boolean {
   for (const node of walkCauseChain(err)) {
     const n = node as any;
@@ -460,6 +501,7 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
       context: { ...err.context, ...ctx },
       revertSelector: err.revertSelector,
       revertData: err.revertData,
+      innerRevertData: err.innerRevertData,
       revertName: err.revertName,
       hint: err.hint,
       cause: err.cause ?? err,
@@ -498,22 +540,58 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
   // 3) Revert — extract selector + map to friendly name when known
   const revertData = extractRevertData(err);
   if (revertData) {
-    const selector = revertData.slice(0, 10).toLowerCase();
-    const entry = revertRegistry.get(selector);
-    if (entry) {
+    const unwrapped = unwrapCallFailed(revertData);
+    const innerRevertData = unwrapped !== revertData ? unwrapped : undefined;
+    const outerSelector = revertData.slice(0, 10).toLowerCase();
+    const selector = unwrapped.slice(0, 10).toLowerCase();
+    const wrapper = innerRevertData ? " inside UserProxy CallFailed(bytes)" : "";
+
+    // The inner revert is the real reason, so it is looked up first. When it
+    // isn't registered, a host's own entry for the wrapper still beats
+    // REVERT_UNKNOWN. Many built-in entries carry only a name, so when the
+    // host registered the wrapper, its userMessage and retryable fill what
+    // the inner entry leaves out; the inner name and selector stay.
+    let match: { selector: string; entry: RevertEntry } | undefined;
+    const innerEntry = revertRegistry.get(selector);
+    const outerEntry = innerRevertData ? revertRegistry.get(outerSelector) : undefined;
+    if (innerEntry) {
+      match = {
+        selector,
+        entry: outerEntry
+          ? {
+              ...innerEntry,
+              userMessage: innerEntry.userMessage ?? outerEntry.userMessage,
+              retryable: innerEntry.retryable ?? outerEntry.retryable,
+            }
+          : innerEntry,
+      };
+    } else if (outerEntry) match = { selector: outerSelector, entry: outerEntry };
+
+    if (match) {
+      const { entry } = match;
+      const wrapperWon = match.selector !== selector;
       return new P2PError({
         code: "REVERT_KNOWN",
         category: "revert",
         userMessage:
           entry.userMessage ??
           `The transaction reverted on-chain (${entry.name}).`,
-        devMessage: `${entry.name}() — ${short}`,
+        devMessage: wrapperWon
+          ? `${entry.name}() wrapping unregistered revert ${selector} — ${short}`
+          : `${entry.name}()${wrapper} — ${short}`,
         retryable: entry.retryable ?? true,
         context: ctx,
-        revertSelector: selector,
+        revertSelector: match.selector,
         revertData,
+        innerRevertData,
         revertName: entry.name,
-        hint: entry.hint,
+        // The host's wrapper entry can't name the inner revert, so keep the
+        // advice for decoding and registering it.
+        hint: wrapperWon
+          ? [entry.hint, `Inner revert ${selector} is not in the registry. ${unknownSelectorHint(selector)}`]
+              .filter(Boolean)
+              .join(" ")
+          : entry.hint,
         cause: err,
       });
     }
@@ -522,14 +600,13 @@ export function classifyError(err: unknown, ctx: P2PErrorContext = {}): P2PError
       category: "revert",
       userMessage:
         "The transaction reverted on-chain for an unrecognized reason. Please try again or contact support.",
-      devMessage: `Unknown revert selector ${selector} — ${short}`,
+      devMessage: `Unknown revert selector ${selector}${wrapper} — ${short}`,
       retryable: true,
       context: ctx,
       revertSelector: selector,
       revertData,
-      hint:
-        `Decode with \`cast 4byte ${selector}\` or https://openchain.xyz/signatures?function=${selector}. ` +
-        `Then call \`registerRevertSelectors({ "${selector}": { name, userMessage } })\` to add it to the registry.`,
+      innerRevertData,
+      hint: unknownSelectorHint(selector),
       cause: err,
     });
   }
@@ -582,6 +659,7 @@ export function logP2PError(err: P2PError): void {
     revertName: err.revertName,
     revertSelector: err.revertSelector,
     revertData: err.revertData,
+    innerRevertData: err.innerRevertData,
     selectorLookup: err.revertSelector
       ? `https://openchain.xyz/signatures?function=${err.revertSelector}`
       : undefined,

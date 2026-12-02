@@ -100,6 +100,8 @@ test("classifyError: selector matching is case-insensitive", () => {
   assert.strictEqual(p.revertName, "B2BIntegratorInactive");
 });
 
+// CallFailed (UserProxy's wrapper) has its own file: errors-callfailed.test.ts.
+
 // ─── classifyError: network errors ──────────────────────────────────
 
 test("classifyError: detects viem TimeoutError as NETWORK_TIMEOUT", () => {
