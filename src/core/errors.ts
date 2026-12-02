@@ -231,6 +231,8 @@ const DEFAULT_REVERT_REGISTRY: Record<string, RevertEntry> = {
     userMessage:
       "No P2P merchant can take this order right now. Please try again shortly.",
     hint: "Diamond couldn't assign a merchant — check circle eligibility, merchant approvals, and on-chain limits.",
+    // Explicit, so a host-registered CallFailed entry can't make it non-retryable.
+    retryable: true,
   },
   "0x4bbac5de": {
     name: "ExchangeNotOperational",

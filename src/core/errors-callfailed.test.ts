@@ -146,9 +146,14 @@ test("inner registered still beats a host-registered wrapper", () => {
   assert.strictEqual(p.revertName, "B2BIntegratorInactive");
   assert.strictEqual(p.revertSelector, "0xee5603c8");
 
+  // NotEnoughEligibleMerchants stays retryable with its own message even
+  // though the host's wrapper entry says retryable:false.
   const noMerchant = classifyError({ data: callFailed("0x5d04ff4c") });
+  assert.strictEqual(noMerchant.code, "REVERT_KNOWN");
   assert.strictEqual(noMerchant.revertName, "NotEnoughEligibleMerchants");
   assert.strictEqual(noMerchant.revertSelector, "0x5d04ff4c");
+  assert.strictEqual(noMerchant.retryable, true);
+  assert.strictEqual(noMerchant.userMessage, NO_MERCHANT_MESSAGE);
 });
 
 test("name-only inner entry takes userMessage and retryable from a host-registered wrapper", () => {
