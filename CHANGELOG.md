@@ -7,6 +7,13 @@ and the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. While
 the package is `0.x`, minor releases may introduce additive prop changes;
 patch releases stay backward-compatible.
 
+## [1.12.0](https://github.com/p2pdotme/widgets/compare/v1.11.0...v1.12.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* **errors:** classify the revert inside UserProxy's CallFailed ([#90](https://github.com/p2pdotme/widgets/issues/90)) ([254f2aa](https://github.com/p2pdotme/widgets/commit/254f2aa))
+
 ## [1.11.0](https://github.com/p2pdotme/widgets/compare/v1.10.0...v1.11.0) (2026-11-18)
 
 
