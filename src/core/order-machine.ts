@@ -20,6 +20,29 @@ async function resolveIdentity(): Promise<RelayIdentity> {
   cachedIdentity = id;
   return id;
 }
+
+// Decrypt the merchant's payment address and record the outcome. Shared by the
+// poll loop and the resume path. Any failure, a Result-Err (the order was
+// encrypted to a relay identity this browser no longer holds) or a throw
+// (resolveIdentity reads localStorage, which throws on corrupt identity JSON or
+// in a storage-blocked iframe), becomes DECRYPT_FAILED. Both call sites run
+// after ACCEPTED has set `acceptedTimestamp`, so the poll never comes back to
+// retry: without this, a throw left the screen on "Decrypting…" for good, and
+// an Err put the old "Session changed" placeholder where the address goes,
+// where it was copyable and QR-encoded as if it were a payee.
+// Exported for unit tests (not re-exported from the package entrypoints).
+export async function decryptAndDispatch(
+  encUpi: string,
+  dispatch: (action: OrderAction) => void,
+): Promise<void> {
+  try {
+    const recipientIdentity = await resolveIdentity();
+    const result = await decryptPaymentAddress({ encrypted: encUpi, recipientIdentity });
+    dispatch(result.isOk() ? { type: "DECRYPTED_UPI", upi: result.value } : { type: "DECRYPT_FAILED" });
+  } catch {
+    dispatch({ type: "DECRYPT_FAILED" });
+  }
+}
 import type { CheckoutSigner, CheckoutPhase, PlaceOrderResult, PlaceOrderContext, CurrencyOption, PendingOrderSummary, ScreeningConfig, LivenessConfig } from "../types";
 import { OrderStatus } from "../types";
 import { DIAMOND_ABI, readSmallOrderFixedFee, LIVENESS_GATE_ABI, fetchLivenessStatus } from "./contracts";
@@ -45,6 +68,9 @@ interface OrderState {
   fiatAmount: bigint | null;
   currency: string;
   decryptedUpi: string | null;
+  // True when the payment address couldn't be decrypted. `decryptedUpi` stays
+  // null, so nothing can render or QR-encode a placeholder as the address.
+  decryptFailed: boolean;
   error: string | null;
   // Pre-order quote — `buyPrice` is fiat-per-USDC at 6 decimals, fetched from
   // the diamond's `getPriceConfig`. Used to derive the routing `fiatAmount`
@@ -103,6 +129,7 @@ type OrderAction =
   | { type: "PLACED"; orderId: string; txHash: string }
   | { type: "ACCEPTED"; fiatAmount: bigint; usdcAmount: bigint; currency: string; fee: bigint; actualUsdcAmount: bigint; acceptedTimestamp: bigint }
   | { type: "DECRYPTED_UPI"; upi: string }
+  | { type: "DECRYPT_FAILED" }
   | { type: "PAID" }
   | { type: "COMPLETED" }
   | { type: "CANCELLED" }
@@ -138,7 +165,7 @@ type OrderAction =
 export const INITIAL: OrderState = {
   phase: "checkout", orderId: null, txHash: null,
   usdcAmount: null, fiatAmount: null, currency: "INR",
-  decryptedUpi: null, error: null,
+  decryptedUpi: null, decryptFailed: false, error: null,
   buyPrice: null, smallOrderThreshold: null, smallOrderFixedFee: null,
   fee: null, actualUsdcAmount: null,
   acceptedTimestamp: null,
@@ -158,7 +185,8 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
       fee: action.fee, actualUsdcAmount: action.actualUsdcAmount,
       acceptedTimestamp: action.acceptedTimestamp,
     };
-    case "DECRYPTED_UPI": return { ...state, decryptedUpi: action.upi };
+    case "DECRYPTED_UPI": return { ...state, decryptedUpi: action.upi, decryptFailed: false };
+    case "DECRYPT_FAILED": return { ...state, decryptedUpi: null, decryptFailed: true };
     case "PAID": return { ...state, phase: "paid", error: null };
     case "COMPLETED": return { ...state, phase: "completed" };
     case "CANCELLED": return { ...state, phase: "cancelled", error: null };
@@ -374,9 +402,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           actualUsdcAmount: actualUsdc,
           acceptedTimestamp: acceptedTs,
         });
-        const recipientIdentity = await resolveIdentity();
-        const result = await decryptPaymentAddress({ encrypted: o.encUpi, recipientIdentity });
-        dispatch({ type: "DECRYPTED_UPI", upi: result.isOk() ? result.value : "Session changed" });
+        await decryptAndDispatch(o.encUpi, dispatch);
       }
 
       if (status === OrderStatus.PAID && state.phase !== "paid" && state.phase !== "completed") {
@@ -629,9 +655,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           actualUsdcAmount: actualUsdc,
           acceptedTimestamp: acceptedTs,
         });
-        const recipientIdentity = await resolveIdentity();
-        const dec = await decryptPaymentAddress({ encrypted: o.encUpi, recipientIdentity });
-        dispatch({ type: "DECRYPTED_UPI", upi: dec.isOk() ? dec.value : "Session changed" });
+        await decryptAndDispatch(o.encUpi, dispatch);
 
         if (status === OrderStatus.PAID) dispatch({ type: "PAID" });
         if (status === OrderStatus.COMPLETED) {
