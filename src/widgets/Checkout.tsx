@@ -274,6 +274,14 @@ export function Checkout(props: CheckoutProps) {
   // Suppressed once the window closes, since `paidBuyOrder` reverts past it —
   // the expired panel in the flow below is what that user needs instead.
   const showConfirmBar = !ctaOnScreen && !timerExpired;
+  // Hold "I've paid" until the payment address has resolved: nobody can have
+  // paid an address that isn't on screen yet. A decrypt FAILURE releases it
+  // again, on purpose: that is typically a user back on another browser or
+  // after clearing storage, who may already have paid from the session that
+  // could see the address. Locking them out would let the order auto-cancel
+  // on a real payment; a false "I've paid" only stalls until the merchant
+  // disputes it.
+  const awaitingAddress = state.phase === "accepted" && !state.decryptedUpi && !state.decryptFailed;
 
   const usdcDisplay = state.usdcAmount ? formatUnits(state.usdcAmount, USDC_DECIMALS) : null;
   const fiatDisplay = state.fiatAmount ? (Number(state.fiatAmount) / 1e6).toFixed(2) : null;
@@ -857,7 +865,9 @@ export function Checkout(props: CheckoutProps) {
                       n={1}
                       done={paymentIntent}
                       title={fiatDisplay ? `Send ${state.currency} ${fiatDisplay}` : "Send the payment"}
-                      subtitle={`To the ${acceptedMeta?.paymentAddressLabel ?? "payment address"} below, from any ${acceptedMeta?.paymentMethodDisplay ?? "payment"} app.`}
+                      subtitle={state.decryptFailed
+                        ? "The payment address couldn't be shown in this browser."
+                        : `To the ${acceptedMeta?.paymentAddressLabel ?? "payment address"} below, from any ${acceptedMeta?.paymentMethodDisplay ?? "payment"} app.`}
                     />
                   </div>
 
@@ -890,6 +900,18 @@ export function Checkout(props: CheckoutProps) {
                         paymentDisplay.single === "" && paymentDisplay.qrPayload ? null : (
                           <CopyRow value={paymentDisplay.single || state.decryptedUpi!} copied={copied === "upi"} onCopy={() => copy(paymentDisplay.single || state.decryptedUpi!, "upi")} />
                         )
+                      ) : state.decryptFailed ? (
+                        <div role="alert" style={{ padding: "12px 14px", background: color.dangerSoft, border: `1px solid color-mix(in srgb, ${color.danger} 25%, transparent)`, borderRadius: radius.md }}>
+                          <p style={{ fontSize: font.md, color: color.danger, margin: 0, lineHeight: 1.45, fontWeight: weight.semibold }}>
+                            Couldn't load the payment details in this browser.
+                          </p>
+                          <p style={{ ...S.muted, margin: "6px 0 0", lineHeight: 1.45 }}>
+                            Don't send money to an address you can't see here.{" "}
+                            {timerExpired
+                              ? `Contact support with Order #${state.orderId}.`
+                              : `If you already paid this order, confirm below; otherwise contact support with Order #${state.orderId}.`}
+                          </p>
+                        </div>
                       ) : (
                         <p style={S.muted}>Decrypting payment details…</p>
                       )}
@@ -1019,21 +1041,23 @@ export function Checkout(props: CheckoutProps) {
 
                     <button
                       ref={confirmRef}
-                      className={returnedFromPayment && !timerExpired ? "p2p-attn" : undefined}
+                      className={returnedFromPayment && !timerExpired && !awaitingAddress ? "p2p-attn" : undefined}
                       style={{
                         ...S.primaryBtn,
-                        opacity: isMarkingPaid || timerExpired ? 0.5 : 1,
-                        cursor: timerExpired ? "not-allowed" : "pointer",
+                        opacity: isMarkingPaid || timerExpired || awaitingAddress ? 0.5 : 1,
+                        cursor: timerExpired || awaitingAddress ? "not-allowed" : "pointer",
                         // Static glow once they've started paying, escalating
                         // to a repeating ring the moment they come back.
-                        ...(returnedFromPayment && !timerExpired
+                        ...(awaitingAddress
+                          ? null
+                          : returnedFromPayment && !timerExpired
                           ? { animation: "p2p-attn 1.6s ease-out 3" }
                           : paymentIntent && !timerExpired
                             ? { boxShadow: `0 0 0 4px ${color.accentSoft}` }
                             : null),
                       }}
                       onClick={handleMarkPaid}
-                      disabled={isMarkingPaid || timerExpired || isCancelling}
+                      disabled={isMarkingPaid || timerExpired || isCancelling || awaitingAddress}
                     >
                       {isMarkingPaid && <Spinner size={14} />}
                       {timerExpired
@@ -1137,14 +1161,14 @@ export function Checkout(props: CheckoutProps) {
                         : "Step 2 · Confirm once you've paid"}
                     </p>
                     <button
-                      className={returnedFromPayment ? "p2p-attn" : undefined}
+                      className={returnedFromPayment && !awaitingAddress ? "p2p-attn" : undefined}
                       style={{
                         ...S.primaryBtn, height: 42,
-                        opacity: isMarkingPaid ? 0.5 : 1,
-                        ...(returnedFromPayment ? { animation: "p2p-attn 1.6s ease-out 3" } : null),
+                        opacity: isMarkingPaid || awaitingAddress ? 0.5 : 1,
+                        ...(returnedFromPayment && !awaitingAddress ? { animation: "p2p-attn 1.6s ease-out 3" } : null),
                       }}
                       onClick={handleMarkPaid}
-                      disabled={isMarkingPaid || isCancelling}
+                      disabled={isMarkingPaid || isCancelling || awaitingAddress}
                       tabIndex={showConfirmBar ? 0 : -1}
                     >
                       {isMarkingPaid && <Spinner size={14} />}
