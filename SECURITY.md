@@ -28,7 +28,7 @@ disclosure is welcome — let us know if you have a preferred window.
 
 In scope:
 
-- The `@p2pdotme/widgets` package code (the widgets, the state
+- The `@p2p-foundation/widgets` package code (the widgets, the state
   machines, the error system, the contract helpers).
 - The examples in `examples/`.
 - Anything that could let an attacker:

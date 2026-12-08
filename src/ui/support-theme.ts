@@ -3,8 +3,8 @@
 // like every other widget, so `theme={CHECKOUT_THEME}` actually applies.
 //
 // The exports below are kept for any host that imports them by name from
-// `@p2pdotme/widgets/support`. New code should import P2PTheme +
-// themeToCssVars from `@p2pdotme/widgets` directly.
+// `@p2p-foundation/widgets/support`. New code should import P2PTheme +
+// themeToCssVars from `@p2p-foundation/widgets` directly.
 
 import type { P2PTheme } from "./theme";
 import { themeToCssVars as themeToCssVarsImpl } from "./theme";

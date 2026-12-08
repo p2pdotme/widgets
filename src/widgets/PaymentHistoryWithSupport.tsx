@@ -111,7 +111,7 @@ export interface PaymentHistoryWithSupportProps
 /**
  * Composed widget: `PaymentHistory` plus the Support launcher per row.
  * Consumers drop this single component into their UI to get order history
- * with support fully integrated. All exports live on `@p2pdotme/widgets/support`.
+ * with support fully integrated. All exports live on `@p2p-foundation/widgets/support`.
  *
  * The native dispute badge in PaymentHistory continues to render on rows
  * where the on-chain disputeStatus is "open" or "resolved", regardless of

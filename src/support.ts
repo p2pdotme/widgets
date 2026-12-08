@@ -1,5 +1,5 @@
 /**
- * `@p2pdotme/widgets/support` — Support widget surface that pairs with
+ * `@p2p-foundation/widgets/support` — Support widget surface that pairs with
  * the bridge service in `p2pdotme/support`.
  *
  * - `Support` — per-order support launcher modal.
@@ -10,7 +10,7 @@
  *   `SupportSigner` without taking a peer dependency on either library.
  *
  * Shared types (`CheckoutSigner`, `P2PTheme`, …) live on the bare
- * `@p2pdotme/widgets` import. Support-specific types here.
+ * `@p2p-foundation/widgets` import. Support-specific types here.
  */
 
 export { Support } from "./widgets/Support";

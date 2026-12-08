@@ -1,11 +1,11 @@
 /**
- * Bare-entry exports for `@p2pdotme/widgets`.
+ * Bare-entry exports for `@p2p-foundation/widgets`.
  *
  * Widgets themselves live behind subpaths so each can be imported (and
  * tree-shaken) independently:
- *   • `@p2pdotme/widgets/checkout`         → { Checkout }
- *   • `@p2pdotme/widgets/cashout`          → { Cashout }
- *   • `@p2pdotme/widgets/payment-history`  → { PaymentHistory }
+ *   • `@p2p-foundation/widgets/checkout`         → { Checkout }
+ *   • `@p2p-foundation/widgets/cashout`          → { Cashout }
+ *   • `@p2p-foundation/widgets/payment-history`  → { PaymentHistory }
  *
  * This module exposes only the SHARED surface — types and helpers usable
  * across widgets — so a host that only renders one widget never pays for

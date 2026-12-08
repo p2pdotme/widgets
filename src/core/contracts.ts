@@ -276,7 +276,7 @@ export function resolveDiamondAddress(
   const hit = DIAMOND_BY_CHAIN[chainId];
   if (!hit) {
     throw new Error(
-      `@p2pdotme/widgets: no diamond address registered for chainId ${chainId}. Pass diamondAddress explicitly.`,
+      `@p2p-foundation/widgets: no diamond address registered for chainId ${chainId}. Pass diamondAddress explicitly.`,
     );
   }
   return hit;
