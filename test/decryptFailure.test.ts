@@ -17,57 +17,65 @@ vi.mock("@p2pdotme/sdk/orders", () => ({
   decryptPaymentAddress: sdk.decrypt,
 }));
 
-import { decryptAndDispatch, reducer, INITIAL } from "../src/core/order-machine";
+type OrderMachine = typeof import("../src/core/order-machine");
 
 const ok = (value: string) => ({ isOk: () => true, value });
 const err = () => ({ isOk: () => false, error: new Error("wrong identity") });
 
 describe("decryptAndDispatch", () => {
-  beforeEach(() => {
+  // resolveIdentity caches the identity at module level, so each test gets a
+  // fresh copy of order-machine and none depends on another's cache.
+  let decryptAndDispatch: OrderMachine["decryptAndDispatch"];
+
+  beforeEach(async () => {
     sdk.storeGet.mockReset().mockResolvedValue({ id: "relay" });
     sdk.decrypt.mockReset();
+    vi.resetModules();
+    ({ decryptAndDispatch } = await import("../src/core/order-machine"));
   });
 
-  it("dispatches the decrypted address", async () => {
-    sdk.decrypt.mockResolvedValue(ok("merchant@okhdfc"));
+  async function run() {
     const dispatch = vi.fn();
     await decryptAndDispatch("enc", dispatch);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledWith({ type: "DECRYPTED_UPI", upi: "merchant@okhdfc" });
+    return dispatch.mock.calls[0][0];
+  }
+
+  it("dispatches the decrypted address", async () => {
+    sdk.decrypt.mockResolvedValue(ok("merchant@okhdfc"));
+    expect(await run()).toEqual({ type: "DECRYPTED_UPI", upi: "merchant@okhdfc" });
   });
 
   it("dispatches DECRYPT_FAILED on a Result-Err, never a placeholder address", async () => {
     sdk.decrypt.mockResolvedValue(err());
-    const dispatch = vi.fn();
-    await decryptAndDispatch("enc", dispatch);
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledWith({ type: "DECRYPT_FAILED" });
+    expect(await run()).toEqual({ type: "DECRYPT_FAILED" });
+  });
+
+  it("treats an empty decrypted address as a failure", async () => {
+    sdk.decrypt.mockResolvedValue(ok("  "));
+    expect(await run()).toEqual({ type: "DECRYPT_FAILED" });
   });
 
   it("dispatches DECRYPT_FAILED when decrypt throws", async () => {
     sdk.decrypt.mockRejectedValue(new Error("bad ciphertext"));
-    const dispatch = vi.fn();
-    await decryptAndDispatch("enc", dispatch);
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledWith({ type: "DECRYPT_FAILED" });
+    expect(await run()).toEqual({ type: "DECRYPT_FAILED" });
   });
 
-  // Runs last in this block: resolveIdentity caches the first identity it
-  // reads, so a throw is only reachable before any successful read. Reset
-  // modules to get a fresh, uncached copy of order-machine.
   it("dispatches DECRYPT_FAILED when reading the relay identity throws", async () => {
-    vi.resetModules();
-    const fresh = await import("../src/core/order-machine");
     sdk.storeGet.mockRejectedValue(new Error("SecurityError: localStorage is blocked"));
-    const dispatch = vi.fn();
-    await fresh.decryptAndDispatch("enc", dispatch);
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledWith({ type: "DECRYPT_FAILED" });
+    expect(await run()).toEqual({ type: "DECRYPT_FAILED" });
     expect(sdk.decrypt).not.toHaveBeenCalled();
   });
 });
 
 describe("decrypt reducer transitions", () => {
+  let reducer: OrderMachine["reducer"];
+  let INITIAL: OrderMachine["INITIAL"];
+
+  beforeEach(async () => {
+    ({ reducer, INITIAL } = await import("../src/core/order-machine"));
+  });
+
   it("starts with no address and no failure", () => {
     expect(INITIAL.decryptedUpi).toBeNull();
     expect(INITIAL.decryptFailed).toBe(false);
@@ -77,6 +85,13 @@ describe("decrypt reducer transitions", () => {
     const s = reducer(INITIAL, { type: "DECRYPT_FAILED" });
     expect(s.decryptFailed).toBe(true);
     expect(s.decryptedUpi).toBeNull();
+  });
+
+  it("a late failure never replaces an address already on screen", () => {
+    const shown = reducer(INITIAL, { type: "DECRYPTED_UPI", upi: "merchant@okhdfc" });
+    const s = reducer(shown, { type: "DECRYPT_FAILED" });
+    expect(s.decryptedUpi).toBe("merchant@okhdfc");
+    expect(s.decryptFailed).toBe(false);
   });
 
   it("a later successful decrypt clears the failure", () => {

@@ -865,7 +865,9 @@ export function Checkout(props: CheckoutProps) {
                       n={1}
                       done={paymentIntent}
                       title={fiatDisplay ? `Send ${state.currency} ${fiatDisplay}` : "Send the payment"}
-                      subtitle={`To the ${acceptedMeta?.paymentAddressLabel ?? "payment address"} below, from any ${acceptedMeta?.paymentMethodDisplay ?? "payment"} app.`}
+                      subtitle={state.decryptFailed
+                        ? "The payment address couldn't be shown in this browser."
+                        : `To the ${acceptedMeta?.paymentAddressLabel ?? "payment address"} below, from any ${acceptedMeta?.paymentMethodDisplay ?? "payment"} app.`}
                     />
                   </div>
 
@@ -904,7 +906,10 @@ export function Checkout(props: CheckoutProps) {
                             Couldn't load the payment details in this browser.
                           </p>
                           <p style={{ ...S.muted, margin: "6px 0 0", lineHeight: 1.45 }}>
-                            Don't send money to an address you can't see here. If you already paid this order, confirm below; otherwise contact support with Order #{state.orderId}.
+                            Don't send money to an address you can't see here.{" "}
+                            {timerExpired
+                              ? `Contact support with Order #${state.orderId}.`
+                              : `If you already paid this order, confirm below; otherwise contact support with Order #${state.orderId}.`}
                           </p>
                         </div>
                       ) : (
@@ -1036,14 +1041,16 @@ export function Checkout(props: CheckoutProps) {
 
                     <button
                       ref={confirmRef}
-                      className={returnedFromPayment && !timerExpired ? "p2p-attn" : undefined}
+                      className={returnedFromPayment && !timerExpired && !awaitingAddress ? "p2p-attn" : undefined}
                       style={{
                         ...S.primaryBtn,
                         opacity: isMarkingPaid || timerExpired || awaitingAddress ? 0.5 : 1,
                         cursor: timerExpired || awaitingAddress ? "not-allowed" : "pointer",
                         // Static glow once they've started paying, escalating
                         // to a repeating ring the moment they come back.
-                        ...(returnedFromPayment && !timerExpired
+                        ...(awaitingAddress
+                          ? null
+                          : returnedFromPayment && !timerExpired
                           ? { animation: "p2p-attn 1.6s ease-out 3" }
                           : paymentIntent && !timerExpired
                             ? { boxShadow: `0 0 0 4px ${color.accentSoft}` }
@@ -1154,11 +1161,11 @@ export function Checkout(props: CheckoutProps) {
                         : "Step 2 · Confirm once you've paid"}
                     </p>
                     <button
-                      className={returnedFromPayment ? "p2p-attn" : undefined}
+                      className={returnedFromPayment && !awaitingAddress ? "p2p-attn" : undefined}
                       style={{
                         ...S.primaryBtn, height: 42,
                         opacity: isMarkingPaid || awaitingAddress ? 0.5 : 1,
-                        ...(returnedFromPayment ? { animation: "p2p-attn 1.6s ease-out 3" } : null),
+                        ...(returnedFromPayment && !awaitingAddress ? { animation: "p2p-attn 1.6s ease-out 3" } : null),
                       }}
                       onClick={handleMarkPaid}
                       disabled={isMarkingPaid || isCancelling || awaitingAddress}

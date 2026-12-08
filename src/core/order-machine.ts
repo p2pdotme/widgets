@@ -21,6 +21,23 @@ async function resolveIdentity(): Promise<RelayIdentity> {
   return id;
 }
 
+import type { CheckoutSigner, CheckoutPhase, PlaceOrderResult, PlaceOrderContext, CurrencyOption, PendingOrderSummary, ScreeningConfig, LivenessConfig } from "../types";
+import { OrderStatus } from "../types";
+import { DIAMOND_ABI, readSmallOrderFixedFee, LIVENESS_GATE_ABI, fetchLivenessStatus } from "./contracts";
+import { DEMO_FIAT_RATE } from "./config";
+import { processB2BBuyOrder } from "./b2b-fraud-engine";
+import { getActiveOrder, setActiveOrder, removeActiveOrder, keyFor, type ActiveOrderKey } from "./active-orders-store";
+import { deriveGate } from "./credit-math";
+import { grossFiatForOrder, computeAmountResolution, type AmountResolution } from "./price-math";
+import { keepOnlyB2BPending } from "./b2b-orders";
+import { computeLivenessGate, createLivenessSession, redeemLivenessAttestation, openVerifyPopup } from "./liveness";
+import {
+  toP2PError,
+  noEligibleMerchantsError,
+  missingRoutingInputsError,
+  type P2PErrorContext,
+} from "./errors";
+
 // Decrypt the merchant's payment address and record the outcome. Shared by the
 // poll loop and the resume path. Any failure, a Result-Err (the order was
 // encrypted to a relay identity this browser no longer holds) or a throw
@@ -38,27 +55,14 @@ export async function decryptAndDispatch(
   try {
     const recipientIdentity = await resolveIdentity();
     const result = await decryptPaymentAddress({ encrypted: encUpi, recipientIdentity });
-    dispatch(result.isOk() ? { type: "DECRYPTED_UPI", upi: result.value } : { type: "DECRYPT_FAILED" });
+    // An empty address is a failure too: there is nothing to pay to, and an
+    // empty `decryptedUpi` would leave the screen on "Decrypting…".
+    const upi = result.isOk() ? result.value.trim() : "";
+    dispatch(upi ? { type: "DECRYPTED_UPI", upi } : { type: "DECRYPT_FAILED" });
   } catch {
     dispatch({ type: "DECRYPT_FAILED" });
   }
 }
-import type { CheckoutSigner, CheckoutPhase, PlaceOrderResult, PlaceOrderContext, CurrencyOption, PendingOrderSummary, ScreeningConfig, LivenessConfig } from "../types";
-import { OrderStatus } from "../types";
-import { DIAMOND_ABI, readSmallOrderFixedFee, LIVENESS_GATE_ABI, fetchLivenessStatus } from "./contracts";
-import { DEMO_FIAT_RATE } from "./config";
-import { processB2BBuyOrder } from "./b2b-fraud-engine";
-import { getActiveOrder, setActiveOrder, removeActiveOrder, keyFor, type ActiveOrderKey } from "./active-orders-store";
-import { deriveGate } from "./credit-math";
-import { grossFiatForOrder, computeAmountResolution, type AmountResolution } from "./price-math";
-import { keepOnlyB2BPending } from "./b2b-orders";
-import { computeLivenessGate, createLivenessSession, redeemLivenessAttestation, openVerifyPopup } from "./liveness";
-import {
-  toP2PError,
-  noEligibleMerchantsError,
-  missingRoutingInputsError,
-  type P2PErrorContext,
-} from "./errors";
 
 interface OrderState {
   phase: CheckoutPhase;
@@ -186,7 +190,9 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
       acceptedTimestamp: action.acceptedTimestamp,
     };
     case "DECRYPTED_UPI": return { ...state, decryptedUpi: action.upi, decryptFailed: false };
-    case "DECRYPT_FAILED": return { ...state, decryptedUpi: null, decryptFailed: true };
+    // A failure never replaces an address already on screen: resume and the
+    // placed-phase poll can both decrypt, and the loser of that race may fail.
+    case "DECRYPT_FAILED": return state.decryptedUpi ? state : { ...state, decryptedUpi: null, decryptFailed: true };
     case "PAID": return { ...state, phase: "paid", error: null };
     case "COMPLETED": return { ...state, phase: "completed" };
     case "CANCELLED": return { ...state, phase: "cancelled", error: null };

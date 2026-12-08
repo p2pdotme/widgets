@@ -101,6 +101,19 @@ describe("Checkout — payment address not resolved", () => {
     for (const b of buttons) expect(b).toBeEnabled();
   });
 
+  it("drops the \"confirm below\" line once the payment window has closed", async () => {
+    override.current = { decryptedUpi: null, decryptFailed: true };
+    renderCheckout();
+    await reachAcceptedPhase();
+    expect(screen.getByRole("alert")).toHaveTextContent(/confirm below/i);
+
+    await act(async () => {
+      vi.advanceTimersByTime(6 * 60 * 1000);
+    });
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/confirm below/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/Contact support with Order #demo1/);
+  });
+
   it("holds \"I've paid\" while the address is still decrypting", async () => {
     override.current = { decryptedUpi: null, decryptFailed: false };
     renderCheckout();
