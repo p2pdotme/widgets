@@ -149,6 +149,90 @@ describe("processB2BBuyOrder + Fingerprint Pro", () => {
     });
   });
 
+  it("hands the signature over when the screening is signed, not when it answers", async () => {
+    let answer: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/fingerprint-log")) return json({ success: true });
+      if (url.endsWith("/activity-logs/b2b-buy-order")) {
+        await answered;
+        return json({ approved: true, activity_log_id: 44 });
+      }
+      if (url.endsWith("/activity-logs/link-order")) return json({ success: true });
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    captureDevice.mockResolvedValue({ status: "sent" });
+    const placeOrder = vi.fn(async () => ({ orderId: "900006", txHash: "0x6" }));
+
+    const buy = processB2BBuyOrder({
+      signer: signer as never,
+      screening: screening as never,
+      placeOrder: placeOrder as never,
+    });
+    await vi.waitFor(() => expect(captureDevice).toHaveBeenCalledTimes(1));
+    const params = captureDevice.mock.calls[0]?.[0];
+    // The screening is still waiting on the engine, yet its headers are out.
+    await expect(params.signedHeaders).resolves.toMatchObject({ "X-Signature": "0xsig" });
+    let logId: number | null | undefined;
+    void params.activityLogId.then((id: number | null) => {
+      logId = id;
+    });
+    await Promise.resolve();
+    expect(logId).toBeUndefined();
+    expect(placeOrder).not.toHaveBeenCalled();
+
+    answer();
+    await expect(buy).resolves.toEqual({ orderId: "900006", txHash: "0x6" });
+    await expect(params.activityLogId).resolves.toBe(44);
+  });
+
+  it("warns when the device check comes to nothing, and only then", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cases: Array<[unknown, boolean]> = [
+      [{ status: "sent", eventId: "e1" }, false],
+      [{ status: "disabled" }, false],
+      [{ status: "skipped", reason: "trigger_off" }, false],
+      [{ status: "skipped", reason: "no_screening_signature" }, true],
+      [{ status: "unavailable", reason: "script_load_fail" }, true],
+      [{ status: "failed", reason: "http_401" }, true],
+    ];
+    for (const [result, warns] of cases) {
+      routeFetch({ approved: true, activity_log_id: 45 });
+      captureDevice.mockReset();
+      captureDevice.mockResolvedValue(result);
+      warn.mockClear();
+
+      await processB2BBuyOrder({
+        signer: signer as never,
+        screening: screening as never,
+        placeOrder: (async () => ({ orderId: "900007", txHash: "0x7" })) as never,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const deviceWarnings = warn.mock.calls.filter(([m]) => String(m).includes("device check"));
+      expect(deviceWarnings.length, JSON.stringify(result)).toBe(warns ? 1 : 0);
+    }
+  });
+
+  it("warns when the device check rejects", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    routeFetch({ approved: true, activity_log_id: 46 });
+    captureDevice.mockRejectedValue(new Error("boom"));
+
+    await processB2BBuyOrder({
+      signer: signer as never,
+      screening: screening as never,
+      placeOrder: (async () => ({ orderId: "900008", txHash: "0x8" })) as never,
+    });
+
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith("[p2p-widget:screening] device check failed", expect.any(Error)),
+    );
+  });
+
   it("skips the device check when the signer can't sign", async () => {
     const placeOrder = vi.fn(async () => ({ orderId: "900004", txHash: "0x3" }));
 

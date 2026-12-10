@@ -60,26 +60,28 @@ export async function processB2BBuyOrder(
   // it can't fail the buy. It reuses the screening's signed headers
   // (no second wallet prompt) and joins the screening through its
   // activity_log_id. The fraud engine decides whether it runs at all.
-  let settleScreening: (
-    result: {
-      headers: Record<string, string> | null;
-      activityLogId: number | null;
+  // The headers settle the moment the screening is signed, not when it
+  // answers, so a slow screening never runs the check out of time;
+  // only the activity_log_id waits for the answer. Settling twice is a
+  // no-op.
+  let settleHeaders: (headers: Record<string, string> | null) => void =
+    () => {};
+  const signedHeaders = new Promise<Record<string, string> | null>(
+    (resolve) => {
+      settleHeaders = resolve;
     },
-  ) => void = () => {};
-  const screened = new Promise<{
-    headers: Record<string, string> | null;
-    activityLogId: number | null;
-  }>((resolve) => {
-    settleScreening = resolve;
+  );
+  let settleActivityLogId: (id: number | null) => void = () => {};
+  const activityLogIdSettled = new Promise<number | null>((resolve) => {
+    settleActivityLogId = resolve;
   });
-  let screeningHeaders: Record<string, string> | null = null;
   startDeviceCheck({
     apiUrl: args.screening.apiUrl,
     signer: fraudSigner,
     trigger: "b2b_buy_order",
     source: args.screening.orderSource,
-    signedHeaders: screened.then((s) => s.headers),
-    activityLogId: screened.then((s) => s.activityLogId),
+    signedHeaders,
+    activityLogId: activityLogIdSettled,
   });
 
   // Fire-and-await fingerprint log first, with a short timeout.
@@ -102,17 +104,16 @@ export async function processB2BBuyOrder(
     screeningResponse = await postB2BActivityLog(
       fraudSigner,
       args.screening,
-      (headers) => {
-        screeningHeaders = headers;
-      },
+      settleHeaders,
     );
   } catch (err) {
     logP2PError(classifyError(err, ctx));
   }
-  settleScreening({
-    headers: screeningHeaders,
-    activityLogId: screeningResponse?.activity_log_id ?? null,
-  });
+  // On every path, rejection included (the device is evidence then
+  // too). If the screening never signed, the headers settle as null
+  // here and the device check skips before any billed identification.
+  settleHeaders(null);
+  settleActivityLogId(screeningResponse?.activity_log_id ?? null);
 
   if (screeningResponse && screeningResponse.approved === false) {
     throw screeningRejectedError(screeningResponse, ctx);
@@ -355,18 +356,47 @@ type CaptureDevice = (params: {
   activityLogId?: PromiseLike<number | null>;
 }) => Promise<unknown>;
 
+/** The SDK's DeviceCaptureResult, as far as this file reads it. */
+type CaptureResult = { status?: string; reason?: string };
+
 /**
- * Start the SDK's Fingerprint Pro capture without ever touching the buy.
- * Looked up at runtime so a host app that resolved an older
- * @p2pdotme/sdk (no `captureDevice`) still checks out normally.
+ * Worth a console warning: no device data came of it. "sent" and
+ * "disabled" (the engine has it off) are normal, and so is "skipped" for
+ * a trigger the engine doesn't want.
+ */
+function captureWentWrong(result: CaptureResult | null | undefined): boolean {
+  const status = result?.status;
+  if (status === "failed" || status === "unavailable") return true;
+  return status === "skipped" && result?.reason !== "trigger_off";
+}
+
+/**
+ * Start the SDK's Fingerprint Pro capture without ever touching the buy;
+ * anything that goes wrong is only logged. Looked up at runtime so a host
+ * app that resolved an SDK without `captureDevice` still checks out
+ * normally.
  */
 function startDeviceCheck(params: Parameters<CaptureDevice>[0]): void {
   try {
     const capture = (fraudEngineSdk as { captureDevice?: CaptureDevice })
       .captureDevice;
     if (typeof capture !== "function") return;
-    void capture(params).catch(() => {});
-  } catch {
-    // Never let the device check affect checkout.
+    void capture(params).then(
+      (result) => {
+        const r = result as CaptureResult | null | undefined;
+        if (captureWentWrong(r)) {
+          console.warn("[p2p-widget:screening] device check did not complete", {
+            status: r?.status,
+            reason: r?.reason,
+          });
+        }
+      },
+      (err: unknown) => {
+        console.warn("[p2p-widget:screening] device check failed", err);
+      },
+    );
+  } catch (err) {
+    // Never let the device check affect checkout; just say why.
+    console.warn("[p2p-widget:screening] device check failed", err);
   }
 }
