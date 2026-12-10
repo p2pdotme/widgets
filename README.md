@@ -1,8 +1,8 @@
-# @p2pdotme/widgets
+# @p2p-foundation/widgets
 
-[![npm version](https://img.shields.io/npm/v/@p2pdotme/widgets.svg)](https://www.npmjs.com/package/@p2pdotme/widgets)
-[![npm downloads](https://img.shields.io/npm/dm/@p2pdotme/widgets.svg)](https://www.npmjs.com/package/@p2pdotme/widgets)
-[![bundle size](https://img.shields.io/bundlephobia/minzip/@p2pdotme/widgets)](https://bundlephobia.com/package/@p2pdotme/widgets)
+[![npm version](https://img.shields.io/npm/v/@p2p-foundation/widgets.svg)](https://www.npmjs.com/package/@p2p-foundation/widgets)
+[![npm downloads](https://img.shields.io/npm/dm/@p2p-foundation/widgets.svg)](https://www.npmjs.com/package/@p2p-foundation/widgets)
+[![bundle size](https://img.shields.io/bundlephobia/minzip/@p2p-foundation/widgets)](https://bundlephobia.com/package/@p2p-foundation/widgets)
 [![CI](https://github.com/p2pdotme/widgets/actions/workflows/ci.yml/badge.svg)](https://github.com/p2pdotme/widgets/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -58,11 +58,11 @@ may add props or events. Pin to a minor (`^0.1.0`) until 1.0.
 ## Install
 
 ```bash
-npm i @p2pdotme/widgets
+npm i @p2p-foundation/widgets
 # or
-pnpm add @p2pdotme/widgets
+pnpm add @p2p-foundation/widgets
 # or
-yarn add @p2pdotme/widgets
+yarn add @p2p-foundation/widgets
 ```
 
 Peer deps your app must have: `react@>=18`, `react-dom@>=18`, `viem@>=2`.
@@ -74,25 +74,25 @@ pays for one widget's bytes:
 
 | Import path | Exports |
 |---|---|
-| `@p2pdotme/widgets` | Shared types + helpers — `CheckoutSigner`, `CurrencyOption`, `P2PError`, `P2PTheme`, `OrderStatus`, `parseOrderIdFromReceipt`, `useUserTxLimit`, `registerRevertSelectors`, validators, ABIs. **No widget components.** |
-| `@p2pdotme/widgets/checkout` | `Checkout` + `CheckoutProps`, `CheckoutPhase`, `PlaceOrderContext`, `PlaceOrderResult`, `PendingOrderSummary`. |
-| `@p2pdotme/widgets/cashout` | `Cashout` + `CashoutProps`, `CashoutPhase`, `PlaceCashoutContext`, `PlaceCashoutResult`, `DeliverUpiContext`, `ReconcileContext`. |
-| `@p2pdotme/widgets/payment-history` | `PaymentHistory` + `PaymentHistoryProps`. |
-| `@p2pdotme/widgets/support` | `Support`, `PaymentHistoryWithSupport` + `SupportProps`, `SupportSigner`, `SupportRole`, `SupportStatus`, `SupportSession`, Privy / Thirdweb signer adapters. |
+| `@p2p-foundation/widgets` | Shared types + helpers — `CheckoutSigner`, `CurrencyOption`, `P2PError`, `P2PTheme`, `OrderStatus`, `parseOrderIdFromReceipt`, `useUserTxLimit`, `registerRevertSelectors`, validators, ABIs. **No widget components.** |
+| `@p2p-foundation/widgets/checkout` | `Checkout` + `CheckoutProps`, `CheckoutPhase`, `PlaceOrderContext`, `PlaceOrderResult`, `PendingOrderSummary`. |
+| `@p2p-foundation/widgets/cashout` | `Cashout` + `CashoutProps`, `CashoutPhase`, `PlaceCashoutContext`, `PlaceCashoutResult`, `DeliverUpiContext`, `ReconcileContext`. |
+| `@p2p-foundation/widgets/payment-history` | `PaymentHistory` + `PaymentHistoryProps`. |
+| `@p2p-foundation/widgets/support` | `Support`, `PaymentHistoryWithSupport` + `SupportProps`, `SupportSigner`, `SupportRole`, `SupportStatus`, `SupportSession`, Privy / Thirdweb signer adapters. |
 
 ```ts
 // Buy flow only
-import { Checkout } from "@p2pdotme/widgets/checkout";
-import type { CheckoutSigner } from "@p2pdotme/widgets";
+import { Checkout } from "@p2p-foundation/widgets/checkout";
+import type { CheckoutSigner } from "@p2p-foundation/widgets";
 
 // Cashout-only host
-import { Cashout } from "@p2pdotme/widgets/cashout";
+import { Cashout } from "@p2p-foundation/widgets/cashout";
 
 // History widget anywhere
-import { PaymentHistory } from "@p2pdotme/widgets/payment-history";
+import { PaymentHistory } from "@p2p-foundation/widgets/payment-history";
 
 // Per-order support chat (drops into a history row, or stands alone)
-import { Support, PaymentHistoryWithSupport } from "@p2pdotme/widgets/support";
+import { Support, PaymentHistoryWithSupport } from "@p2p-foundation/widgets/support";
 ```
 
 Tree-shakers (Vite/Next/Webpack/esbuild) all honor the `exports` map, so
@@ -132,12 +132,12 @@ import {
   parseOrderIdFromReceipt,
   type CheckoutSigner,
   type CurrencyOption,
-} from "@p2pdotme/widgets";
+} from "@p2p-foundation/widgets";
 import {
   Checkout,
   type PlaceOrderContext,
   type PlaceOrderResult,
-} from "@p2pdotme/widgets/checkout";
+} from "@p2p-foundation/widgets/checkout";
 import { encodeFunctionData, stringToHex, createPublicClient, http } from "viem";
 import { baseSepolia } from "viem/chains";
 import {
@@ -299,7 +299,7 @@ The host returns `{ ..., creditOnly: true }` and the widget snaps to a
 Two optional callbacks on `<Checkout>` — both must be set together:
 
 ```tsx
-import { Checkout, type PendingOrderSummary } from "@p2pdotme/widgets/checkout";
+import { Checkout, type PendingOrderSummary } from "@p2p-foundation/widgets/checkout";
 import { createPublicClient, http, parseAbi } from "viem";
 import { baseSepolia } from "viem/chains";
 
@@ -370,12 +370,12 @@ integrator-agnostic. It orchestrates the **Diamond-level** lifecycle
 and delegates the integrator-specific tx encoding to host callbacks.
 
 ```tsx
-import { type CurrencyOption } from "@p2pdotme/widgets";
+import { type CurrencyOption } from "@p2p-foundation/widgets";
 import {
   Cashout,
   type PlaceCashoutContext, type PlaceCashoutResult,
   type DeliverUpiContext, type ReconcileContext,
-} from "@p2pdotme/widgets/cashout";
+} from "@p2p-foundation/widgets/cashout";
 
 const CURRENCIES: CurrencyOption[] = [
   { symbol: "INR", flag: "🇮🇳", paymentMethod: "UPI" /* circleId optional */ },
@@ -683,9 +683,9 @@ chain and snaps directly to whichever screen the order is currently on
 
 ```tsx
 import { useCallback, useState } from "react";
-import { type CheckoutSigner } from "@p2pdotme/widgets";
-import { Checkout } from "@p2pdotme/widgets/checkout";
-import { PaymentHistory } from "@p2pdotme/widgets/payment-history";
+import { type CheckoutSigner } from "@p2p-foundation/widgets";
+import { Checkout } from "@p2p-foundation/widgets/checkout";
+import { PaymentHistory } from "@p2p-foundation/widgets/payment-history";
 
 export function HomePage({ signer }: { signer: CheckoutSigner }) {
   const [resumeOrderId, setResumeOrderId] = useState<string | null>(null);
@@ -836,7 +836,7 @@ land in the same thread with neutral, identity-masked labels
 ("Customer" ↔ "Order Fulfillment Partner") instead of swapping wallet
 addresses or handles on Telegram.
 
-Two surfaces ship from `@p2pdotme/widgets/support`:
+Two surfaces ship from `@p2p-foundation/widgets/support`:
 
 - **`<Support>`** — a standalone launcher button + modal you drop next to
   any order surface.
@@ -848,8 +848,8 @@ Two surfaces ship from `@p2pdotme/widgets/support`:
 ### Quick start
 
 ```tsx
-import { PaymentHistoryWithSupport } from "@p2pdotme/widgets/support";
-import type { CheckoutSigner } from "@p2pdotme/widgets";
+import { PaymentHistoryWithSupport } from "@p2p-foundation/widgets/support";
+import type { CheckoutSigner } from "@p2p-foundation/widgets";
 
 export function OrdersDrawer({ signer }: { signer: CheckoutSigner }) {
   return (
@@ -873,7 +873,7 @@ export function OrdersDrawer({ signer }: { signer: CheckoutSigner }) {
 Or, standalone, alongside an existing tracker:
 
 ```tsx
-import { Support } from "@p2pdotme/widgets/support";
+import { Support } from "@p2p-foundation/widgets/support";
 
 <Support
   orderId={order.id}
@@ -924,7 +924,7 @@ just `{ address, signMessage }`. Any `CheckoutSigner` with a working
 `<Checkout>` works here. Convenience adapters ship from the same subpath:
 
 ```ts
-import { fromPrivyWallet, fromThirdwebAccount } from "@p2pdotme/widgets/support";
+import { fromPrivyWallet, fromThirdwebAccount } from "@p2p-foundation/widgets/support";
 ```
 
 ### Bridge
@@ -1161,8 +1161,8 @@ CSS-in-JS apps, sandboxed iframes, or hosts where editing global CSS isn't
 practical. All three widgets accept the same prop shape:
 
 ```tsx
-import { type P2PTheme } from "@p2pdotme/widgets";
-import { Checkout } from "@p2pdotme/widgets/checkout";
+import { type P2PTheme } from "@p2p-foundation/widgets";
+import { Checkout } from "@p2p-foundation/widgets/checkout";
 
 const theme: P2PTheme = {
   colors: {
@@ -1384,7 +1384,7 @@ in your product UI without rolling your own viem client.
 ### `useUserTxLimit` (React hook)
 
 ```tsx
-import { useUserTxLimit } from "@p2pdotme/widgets";
+import { useUserTxLimit } from "@p2p-foundation/widgets";
 
 function TxLimitBadge({ integrator }: { integrator: `0x${string}` }) {
   const { data, error, isLoading, refetch } = useUserTxLimit(integrator, {
@@ -1416,7 +1416,7 @@ the address to short-circuit until it's ready.
 For non-React contexts (server components, scripts, Node tooling):
 
 ```ts
-import { fetchUserTxLimit } from "@p2pdotme/widgets";
+import { fetchUserTxLimit } from "@p2p-foundation/widgets";
 
 const { raw, formatted } = await fetchUserTxLimit(INTEGRATOR_ADDRESS, {
   chainId: 84532,
@@ -1508,7 +1508,7 @@ wire the read into your own wagmi/viem setup (`useReadContract`, etc.).
 
 ### What lives where
 
-| | Widget (`@p2pdotme/widgets`) | Host (your app) |
+| | Widget (`@p2p-foundation/widgets`) | Host (your app) |
 |---|---|---|
 | Diamond reads (status, price config, additional details) | ✅ | — |
 | SDK circle routing via `placeOrder.prepare` | ✅ | — |
@@ -1610,7 +1610,7 @@ import {
   getPaymentLabelFor,
   // enum
   OrderStatus,
-} from "@p2pdotme/widgets";
+} from "@p2p-foundation/widgets";
 ```
 
 **The package ships no integrator-specific ABIs.** `MarketplaceCheckoutIntegrator`,
@@ -1745,8 +1745,8 @@ context so it shows up in Sentry / DataDog without extra wiring.
 ### Branching on the code
 
 ```tsx
-import { P2PError } from "@p2pdotme/widgets";
-import { Checkout } from "@p2pdotme/widgets/checkout";
+import { P2PError } from "@p2p-foundation/widgets";
+import { Checkout } from "@p2p-foundation/widgets/checkout";
 
 <Checkout
   /* … */
@@ -1782,7 +1782,7 @@ message instead of "The transaction reverted on-chain for an unrecognized
 reason":
 
 ```ts
-import { registerRevertSelectors } from "@p2pdotme/widgets";
+import { registerRevertSelectors } from "@p2p-foundation/widgets";
 
 // One-time, at app boot.
 registerRevertSelectors({

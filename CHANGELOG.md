@@ -1,11 +1,22 @@
 # Changelog
 
-All notable changes to `@p2pdotme/widgets` are documented here.
+All notable changes to `@p2p-foundation/widgets` (published as `@p2pdotme/widgets` up to 1.11.0) are documented here.
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. While
 the package is `0.x`, minor releases may introduce additive prop changes;
 patch releases stay backward-compatible.
+
+## [1.12.0](https://github.com/p2pdotme/widgets/compare/v1.11.0...v1.12.0) (2026-12-07)
+
+
+### ⚠ Package renamed
+
+* Published as **`@p2p-foundation/widgets`** from this release on. `@p2pdotme/widgets` stays at 1.11.0 and gets no further releases. To upgrade, replace `@p2pdotme/widgets` with `@p2p-foundation/widgets` in `package.json` and in every import (including the `/checkout`, `/cashout`, `/payment-history` and `/support` subpaths). The API is unchanged.
+
+### Bug Fixes
+
+* **errors:** classify the revert inside UserProxy's CallFailed ([#90](https://github.com/p2pdotme/widgets/issues/90)) ([254f2aa](https://github.com/p2pdotme/widgets/commit/254f2aa))
 
 ## [1.11.0](https://github.com/p2pdotme/widgets/compare/v1.10.0...v1.11.0) (2026-11-18)
 

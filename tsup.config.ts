@@ -2,7 +2,7 @@ import { defineConfig } from "tsup";
 
 export default defineConfig({
   // One entry per subpath. The `exports` map in package.json routes each
-  // entry under a public import path (e.g. `@p2pdotme/widgets/checkout`).
+  // entry under a public import path (e.g. `@p2p-foundation/widgets/checkout`).
   // The bare `index` entry exposes only shared types + helpers — widgets
   // themselves stay behind their subpaths so hosts pay only for what they
   // import.

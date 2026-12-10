@@ -30,19 +30,19 @@ import {
   parseOrderIdFromReceipt,
   type CheckoutSigner,
   type CurrencyOption,
-} from "@p2pdotme/widgets";
+} from "@p2p-foundation/widgets";
 import {
   Checkout,
   type PlaceOrderContext,
   type PlaceOrderResult,
-} from "@p2pdotme/widgets/checkout";
+} from "@p2p-foundation/widgets/checkout";
 import {
   Cashout,
   type DeliverUpiContext,
   type PlaceCashoutContext,
   type PlaceCashoutResult,
   type ReconcileContext,
-} from "@p2pdotme/widgets/cashout";
+} from "@p2p-foundation/widgets/cashout";
 import {
   createLocalStorageRelayStore,
   createRelayIdentity,

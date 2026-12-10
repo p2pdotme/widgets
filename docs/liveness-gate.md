@@ -42,10 +42,10 @@ sessions and devices — verify once, never again.
 
 ## Enabling it (host)
 
-Bump `@p2pdotme/widgets` and add one prop:
+Bump `@p2p-foundation/widgets` and add one prop:
 
 ```tsx
-import { Checkout } from "@p2pdotme/widgets/checkout";
+import { Checkout } from "@p2p-foundation/widgets/checkout";
 
 <Checkout
   /* …all your existing props (signer, placeOrder, currencies, …) … */
