@@ -775,6 +775,35 @@ export function screeningApiError(
  * render a tailored message; `restrictedUntil` is set when
  * `reason==='user_restricted'`.
  */
+/**
+ * The restriction end as the buyer's local date and time, e.g.
+ * "17 Dec, 7:08 am". `undefined` when the value is missing, invalid or
+ * already past, so the caller falls back to a message without a time.
+ */
+export function formatRestrictionEnd(
+  restrictedUntil: string | null | undefined,
+  now: Date = new Date(),
+  locale?: string,
+  timeZone?: string,
+): string | undefined {
+  if (!restrictedUntil) return undefined;
+  const end = new Date(restrictedUntil);
+  if (Number.isNaN(end.getTime()) || end.getTime() <= now.getTime()) {
+    return undefined;
+  }
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      day: "numeric",
+      month: "short",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone,
+    }).format(end);
+  } catch {
+    return undefined;
+  }
+}
+
 export function screeningRejectedError(
   res: {
     reason?: string | null;
@@ -788,7 +817,10 @@ export function screeningRejectedError(
 
   let userMessage: string;
   if (reason === "user_restricted") {
-    userMessage = "We saw unusual activity - pls wait for sometime as a minor update";
+    const end = formatRestrictionEnd(restrictedUntil);
+    userMessage = end
+      ? `Too many cancelled orders in a short time. You can place a new order after ${end}.`
+      : "Too many cancelled orders in a short time. Please try again later.";
   } else if (reason === "cluster_blacklisted") {
     userMessage =
       "This order cannot be processed. Please contact support if you believe this is in error.";

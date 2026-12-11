@@ -8,6 +8,8 @@ import {
   noEligibleMerchantsError,
   missingRoutingInputsError,
   encryptionPreflightError,
+  formatRestrictionEnd,
+  screeningRejectedError,
 } from "./errors.ts";
 
 // Silence the structured `console.error` that the classifier's logger emits
@@ -251,4 +253,48 @@ test("P2PError: devMessage falls back to userMessage when omitted", () => {
 // Restore console.error so subsequent test files (if any) see normal output.
 test("teardown: restore console.error", () => {
   console.error = realConsoleError;
+});
+
+// ─── screeningRejectedError: user_restricted says when ──────────────
+
+test("formatRestrictionEnd: local date and time of the end", () => {
+  const now = new Date("2026-12-11T12:00:00Z");
+  const out = formatRestrictionEnd(
+    "2026-12-17T01:38:42+00:00",
+    now,
+    "en-GB",
+    "Asia/Kolkata",
+  );
+  assert.ok(out && out.includes("17 Dec"), out);
+  assert.ok(out && out.includes("7:08"), out);
+});
+
+test("formatRestrictionEnd: missing, invalid or past gives undefined", () => {
+  const now = new Date("2026-12-18T00:00:00Z");
+  assert.strictEqual(formatRestrictionEnd(undefined, now), undefined);
+  assert.strictEqual(formatRestrictionEnd("not a date", now), undefined);
+  assert.strictEqual(
+    formatRestrictionEnd("2026-12-17T01:38:42+00:00", now),
+    undefined,
+  );
+});
+
+test("screeningRejectedError: user_restricted message carries the end", () => {
+  const until = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+  const e = screeningRejectedError(
+    { reason: "user_restricted", restricted_until: until },
+    {},
+  );
+  assert.strictEqual(e.code, "SCREENING_REJECTED");
+  assert.ok(e.userMessage.startsWith("Too many cancelled orders"));
+  assert.ok(e.userMessage.includes("You can place a new order after"));
+  assert.ok(!e.userMessage.includes("minor update"));
+});
+
+test("screeningRejectedError: user_restricted without an end time", () => {
+  const e = screeningRejectedError({ reason: "user_restricted" }, {});
+  assert.strictEqual(
+    e.userMessage,
+    "Too many cancelled orders in a short time. Please try again later.",
+  );
 });
