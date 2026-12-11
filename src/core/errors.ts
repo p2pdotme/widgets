@@ -769,21 +769,15 @@ export function screeningApiError(
 }
 
 /**
- * Backend explicitly rejected the order at the screening gate
- * (`approved=false`). Distinct from `screeningApiError`, which is a
- * fail-open transport-level failure. Carries `reason` so the host can
- * render a tailored message; `restrictedUntil` is set when
- * `reason==='user_restricted'`.
- */
-/**
- * The restriction end as the buyer's local date and time, e.g.
- * "17 Dec, 7:08 am". `undefined` when the value is missing, invalid or
- * already past, so the caller falls back to a message without a time.
+ * The restriction end in the buyer's time zone, e.g. "17 Dec, 07:09
+ * GMT+5:30". Rounded up to the next minute so a retry at the time shown
+ * is never refused, and in English to match the message around it.
+ * `undefined` when the value is missing, invalid or already past, so
+ * the caller falls back to a message without a time.
  */
 export function formatRestrictionEnd(
   restrictedUntil: string | null | undefined,
   now: Date = new Date(),
-  locale?: string,
   timeZone?: string,
 ): string | undefined {
   if (!restrictedUntil) return undefined;
@@ -791,19 +785,28 @@ export function formatRestrictionEnd(
   if (Number.isNaN(end.getTime()) || end.getTime() <= now.getTime()) {
     return undefined;
   }
+  const shown = new Date(Math.ceil(end.getTime() / 60000) * 60000);
   try {
-    return new Intl.DateTimeFormat(locale, {
+    return new Intl.DateTimeFormat("en-GB", {
       day: "numeric",
       month: "short",
-      hour: "numeric",
+      hour: "2-digit",
       minute: "2-digit",
+      timeZoneName: "short",
       timeZone,
-    }).format(end);
+    }).format(shown);
   } catch {
     return undefined;
   }
 }
 
+/**
+ * Backend explicitly rejected the order at the screening gate
+ * (`approved=false`). Distinct from `screeningApiError`, which is a
+ * fail-open transport-level failure. Carries `reason` so the host can
+ * render a tailored message; `restrictedUntil` is set when
+ * `reason==='user_restricted'`.
+ */
 export function screeningRejectedError(
   res: {
     reason?: string | null;

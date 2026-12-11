@@ -251,10 +251,6 @@ test("P2PError: devMessage falls back to userMessage when omitted", () => {
 });
 
 // Restore console.error so subsequent test files (if any) see normal output.
-test("teardown: restore console.error", () => {
-  console.error = realConsoleError;
-});
-
 // ─── screeningRejectedError: user_restricted says when ──────────────
 
 test("formatRestrictionEnd: local date and time of the end", () => {
@@ -262,11 +258,18 @@ test("formatRestrictionEnd: local date and time of the end", () => {
   const out = formatRestrictionEnd(
     "2026-12-17T01:38:42+00:00",
     now,
-    "en-GB",
     "Asia/Kolkata",
   );
+  // 07:08:42 IST, rounded up so a retry at the time shown goes through.
   assert.ok(out && out.includes("17 Dec"), out);
-  assert.ok(out && out.includes("7:08"), out);
+  assert.ok(out && out.includes("07:09"), out);
+  assert.ok(out && out.includes("GMT+5:30"), out);
+  const exact = formatRestrictionEnd(
+    "2026-12-17T01:38:00Z",
+    now,
+    "America/Sao_Paulo",
+  );
+  assert.ok(exact && exact.includes("22:38"), exact);
 });
 
 test("formatRestrictionEnd: missing, invalid or past gives undefined", () => {
@@ -297,4 +300,8 @@ test("screeningRejectedError: user_restricted without an end time", () => {
     e.userMessage,
     "Too many cancelled orders in a short time. Please try again later.",
   );
+});
+
+test("teardown: restore console.error", () => {
+  console.error = realConsoleError;
 });
