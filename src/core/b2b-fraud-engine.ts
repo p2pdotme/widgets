@@ -375,11 +375,18 @@ function captureWentWrong(result: CaptureResult | null | undefined): boolean {
  * anything that goes wrong is only logged. Looked up at runtime so a host
  * app that resolved an SDK without `captureDevice` still checks out
  * normally.
+ *
+ * Through Reflect.get, not `fraudEngineSdk.captureDevice`: webpack checks a
+ * namespace member access against the module's exports and fails a Next.js
+ * production build when it is missing. npm dedupes our
+ * `npm:@p2p-foundation/sdk` alias onto a host's own `@p2pdotme/sdk` 1.3.x,
+ * which has no `captureDevice`, so that build broke (payqr, 1.13.0 tarball).
  */
 function startDeviceCheck(params: Parameters<CaptureDevice>[0]): void {
   try {
-    const capture = (fraudEngineSdk as { captureDevice?: CaptureDevice })
-      .captureDevice;
+    const capture = Reflect.get(fraudEngineSdk, "captureDevice") as
+      | CaptureDevice
+      | undefined;
     if (typeof capture !== "function") return;
     void capture(params).then(
       (result) => {
