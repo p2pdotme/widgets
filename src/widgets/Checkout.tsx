@@ -162,7 +162,7 @@ export function Checkout(props: CheckoutProps) {
 
   const {
     state, handlePlaceOrder, markPaid, cancelOrder, startLivenessVerification,
-    resolvedUsdcAmount, amountStatus, gate,
+    dismissError, resolvedUsdcAmount, amountStatus, gate,
   } = useOrderMachine({
     orderId: initialOrderId, placeOrder,
     signer, chainId, diamondAddress, rpcUrl, demo,
@@ -1221,7 +1221,12 @@ export function Checkout(props: CheckoutProps) {
               </svg>
             </div>
             <h2 style={S.h2}>{state.error}</h2>
-            {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={handlePlaceOrder}>Try again</button>}
+            {/* A failure that can't succeed on a plain retry (rejected, limits,
+                setup bugs) offers Back to the form instead of Try again, so it
+                isn't re-submitted, and re-screened, on a loop. */}
+            {state.errorRetryable
+              ? hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={handlePlaceOrder}>Try again</button>
+              : <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={dismissError}>Back</button>}
           </div>
         )}
       </div>

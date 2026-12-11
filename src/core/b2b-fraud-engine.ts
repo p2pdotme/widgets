@@ -13,9 +13,15 @@ import type {
 import {
   classifyError,
   livenessRequiredError,
+  P2PError,
   logP2PError,
   screeningApiError,
+  screeningFailedError,
   screeningRejectedError,
+  screeningConfigError,
+  screeningLogError,
+  screeningSignError,
+  screeningSignerMissingError,
   type P2PErrorContext,
 } from "./errors";
 
@@ -47,12 +53,12 @@ export async function processB2BBuyOrder(
     flow: "screening",
     user: args.signer?.address,
   };
+  // Fail closed: screening is configured, so a buy is placed only on an
+  // explicit approval from the fraud engine. A signer that can't sign
+  // can't be screened, so the order is refused, never placed unscreened.
   const fraudSigner = toFraudEngineSigner(args.signer);
   if (!fraudSigner) {
-    console.warn(
-      "[p2p-widget:screening] screening configured but signer.signMessage is missing; placing order without fraud-engine logging",
-    );
-    return args.placeOrder();
+    throw screeningSignerMissingError(ctx);
   }
 
   // Fingerprint Pro device check, started first so it runs beside
@@ -88,18 +94,32 @@ export async function processB2BBuyOrder(
   // Doing this before the activity log ensures the backend cluster
   // gate sees the most up-to-date wallet→fingerprint mapping for
   // this device/domain. Failures are fail-open: a missing
-  // fingerprint must never block a buy.
+  // fingerprint must never block a buy. The one exception is its
+  // signature: a user who declines this prompt has declined the
+  // verification, so the buy stops here rather than raising a second
+  // prompt for the screening that they would decline as well.
   try {
     await postFingerprintLog(fraudSigner, args.screening);
   } catch (err) {
+    if (
+      err instanceof P2PError &&
+      (err.code === "SCREENING_SIGN_REJECTED" || err.code === "SCREENING_SIGN_FAILED")
+    ) {
+      // Nothing was signed: let the device check skip instead of waiting.
+      settleHeaders(null);
+      settleActivityLogId(null);
+      throw classifyError(err, ctx);
+    }
     logP2PError(classifyError(err, ctx));
   }
 
-  // Fail-open semantics: transport-level errors (network, 5xx,
-  // signing) get logged and the order proceeds. Explicit
-  // `approved=false` from the backend, however, is a hard reject —
-  // we MUST NOT call placeOrder in that case.
+  // Fail-closed semantics: placeOrder runs only on `approved=true`.
+  // A declined signature, a network error, a non-2xx, or a response
+  // without an approval all stop the buy here (after the device check's
+  // promises settle below), and an explicit `approved=false` is a hard
+  // reject.
   let screeningResponse: B2BScreeningResponse | null = null;
+  let screeningError: unknown;
   try {
     screeningResponse = await postB2BActivityLog(
       fraudSigner,
@@ -107,7 +127,7 @@ export async function processB2BBuyOrder(
       settleHeaders,
     );
   } catch (err) {
-    logP2PError(classifyError(err, ctx));
+    screeningError = err;
   }
   // On every path, rejection included (the device is evidence then
   // too). If the screening never signed, the headers settle as null
@@ -115,7 +135,11 @@ export async function processB2BBuyOrder(
   settleHeaders(null);
   settleActivityLogId(screeningResponse?.activity_log_id ?? null);
 
-  if (screeningResponse && screeningResponse.approved === false) {
+  if (!screeningResponse) {
+    throw screeningFailedError(screeningError, ctx);
+  }
+
+  if (screeningResponse.approved === false) {
     throw screeningRejectedError(screeningResponse, ctx);
   }
 
@@ -130,7 +154,7 @@ export async function processB2BBuyOrder(
     throw livenessRequiredError(screeningResponse, ctx);
   }
 
-  const activityLogId = screeningResponse?.activity_log_id ?? null;
+  const activityLogId = screeningResponse.activity_log_id ?? null;
   const result = await args.placeOrder();
 
   if (activityLogId !== null) {
@@ -193,38 +217,81 @@ async function postB2BActivityLog(
     domain: getDomain(),
   });
 
-  const encrypted = await encryptPayload(payload, aad, screening.encryptionKey);
-  const headers = await getSignedHeaders(signer, "activity-log");
+  let encrypted: string;
+  try {
+    encrypted = await encryptPayload(payload, aad, screening.encryptionKey);
+  } catch (err) {
+    // A bad key or no crypto.subtle (insecure context): retrying won't help.
+    throw screeningConfigError(
+      `Couldn't encrypt the screening payload: ${err instanceof Error ? err.message : String(err)}`,
+      { flow: "screening", user: userAddress },
+      err,
+    );
+  }
+  const headers = await signScreening(signer, "activity-log", userAddress);
   onSigned?.(headers);
 
   const endpoint = "/activity-logs/b2b-buy-order";
   const url = `${trimSlash(screening.apiUrl)}${endpoint}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({
-      user_address: userAddress,
-      timestamp,
-      encrypted_payload: encrypted,
-    }),
-  });
-  if (!res.ok) {
-    throw screeningApiError(res.status, endpoint, {
-      flow: "screening",
-      user: userAddress,
+  // Screening fails closed, so a hung engine must end as a retryable error
+  // rather than an endless spinner. The timeout covers the body read too.
+  const data = await withTimeout(SCREENING_TIMEOUT_MS, async (signal) => {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({
+        user_address: userAddress,
+        timestamp,
+        encrypted_payload: encrypted,
+      }),
+      signal,
     });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw screeningApiError(
+        res.status,
+        endpoint,
+        { flow: "screening", user: userAddress },
+        detail,
+      );
+    }
+    try {
+      return (await res.json()) as B2BScreeningResponse | null;
+    } catch (err) {
+      // A timeout while reading the body is still a timeout.
+      if (signal?.aborted) throw err;
+      // A 200 that isn't JSON is a wrong apiUrl (e.g. an SPA host
+      // answering index.html), which a retry won't fix.
+      throw screeningConfigError(
+        `${endpoint} answered 200 with a body that isn't JSON; check screening.apiUrl (it must include /api/v1)`,
+        { flow: "screening", user: userAddress },
+        err,
+      );
+    }
+  });
+  // Fail closed: anything but an explicit boolean decision is no answer,
+  // and a 200 without one is the wrong endpoint, not an outage.
+  if (
+    !data ||
+    typeof data !== "object" ||
+    (data.approved !== true && data.approved !== false)
+  ) {
+    throw screeningConfigError(
+      `${endpoint} answered 200 without an approved decision; check screening.apiUrl`,
+      { flow: "screening", user: userAddress },
+    );
   }
-  const data = (await res.json()) as B2BScreeningResponse;
   // Reject responses legitimately omit activity_log_id only when the
   // backend short-circuited before persisting (shouldn't happen, but
   // defensively allow null on approved=false). For approved!=false
   // we still require activity_log_id so the post-tx /link-order call
   // has something to bind to.
   if (data.approved !== false && data.activity_log_id == null) {
-    throw screeningApiError(200, `${endpoint} (missing activity_log_id)`, {
-      flow: "screening",
-      user: userAddress,
-    });
+    // The engine answered, so this isn't an outage a retry would clear.
+    throw screeningConfigError(
+      `${endpoint} approved without an activity_log_id`,
+      { flow: "screening", user: userAddress },
+    );
   }
   return data;
 }
@@ -248,7 +315,7 @@ async function linkOrder(
     }),
   });
   if (!res.ok) {
-    throw screeningApiError(res.status, endpoint, {
+    throw screeningLogError(res.status, endpoint, {
       flow: "screening",
       user: signer.address,
       orderId,
@@ -286,6 +353,79 @@ function getMinimalDeviceDetails(): Record<string, unknown> {
   };
 }
 
+/**
+ * How long the b2b-buy-order request may take before the buy is refused.
+ * Generous on purpose: the engine saves an approval before it answers and
+ * counts it as an order in progress, so giving up on a slow answer that
+ * did approve makes a retry come back `order_in_progress`.
+ */
+export const SCREENING_TIMEOUT_MS = 30_000;
+/** The fingerprint log is fail-open, so it gets a short leash. */
+export const FINGERPRINT_LOG_TIMEOUT_MS = 5_000;
+/**
+ * How long a screening signature prompt may stay unanswered (a dropped
+ * WalletConnect session never settles). The engine refuses signatures
+ * older than 300 s anyway.
+ */
+export const SIGNATURE_TIMEOUT_MS = 120_000;
+
+/**
+ * Runs `run` with an AbortSignal that fires after `ms`, and clears the
+ * timer when it settles. AbortController + setTimeout rather than
+ * AbortSignal.timeout, which Safari < 16 and older WebViews lack.
+ */
+async function withTimeout<T>(
+  ms: number,
+  run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (typeof AbortController === "undefined") {
+      // Can't cancel the request, but the buy still mustn't hang on it.
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`No answer within ${ms} ms`)), ms);
+      });
+      return await Promise.race([run(undefined), expired]);
+    }
+    const controller = new AbortController();
+    timer = setTimeout(() => controller.abort(), ms);
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Signs a screening request. Any failure here is the signing step, however
+ * the wallet words it (see screeningSignError), and a prompt left
+ * unanswered for SIGNATURE_TIMEOUT_MS fails as SCREENING_SIGN_FAILED.
+ */
+async function signScreening(
+  signer: FraudEngineSigner,
+  action: "activity-log" | "fingerprint-log",
+  userAddress: string,
+): Promise<Record<string, string>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const unanswered = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `Wallet didn't answer the ${action} signature request within ${SIGNATURE_TIMEOUT_MS / 1000} s`,
+          ),
+        ),
+      SIGNATURE_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([getSignedHeaders(signer, action), unanswered]);
+  } catch (err) {
+    throw screeningSignError(err, { flow: "screening", user: userAddress });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function trimSlash(s: string): string {
   return s.endsWith("/") ? s.slice(0, -1) : s;
 }
@@ -307,7 +447,8 @@ function getDomain(): string {
  * POST /fingerprint-log. Fire-before-order so the backend cluster
  * gate sees the freshest wallet→fingerprint mapping for this device.
  * Short timeout + fail-open: a missing fingerprint must not block
- * the buy.
+ * the buy. A failed signature throws SCREENING_SIGN_REJECTED or
+ * SCREENING_SIGN_FAILED, which the caller does not swallow.
  */
 async function postFingerprintLog(
   signer: FraudEngineSigner,
@@ -326,21 +467,25 @@ async function postFingerprintLog(
     domain: getDomain(),
   });
   const encrypted = await encryptPayload(payload, aad, screening.encryptionKey);
-  const headers = await getSignedHeaders(signer, "fingerprint-log");
+  const headers = await signScreening(signer, "fingerprint-log", userAddress);
 
   const endpoint = "/fingerprint-log";
   const url = `${trimSlash(screening.apiUrl)}${endpoint}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({
-      user_address: userAddress,
-      timestamp,
-      encrypted_payload: encrypted,
+  // A hung engine must not stall the buy here, before the screening.
+  const res = await withTimeout(FINGERPRINT_LOG_TIMEOUT_MS, (signal) =>
+    fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({
+        user_address: userAddress,
+        timestamp,
+        encrypted_payload: encrypted,
+      }),
+      signal,
     }),
-  });
+  );
   if (!res.ok) {
-    throw screeningApiError(res.status, endpoint, {
+    throw screeningLogError(res.status, endpoint, {
       flow: "screening",
       user: userAddress,
     });

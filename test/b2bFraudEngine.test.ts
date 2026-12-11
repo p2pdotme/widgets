@@ -12,6 +12,7 @@ vi.mock("@p2pdotme/sdk/fraud-engine", () => ({
   })),
 }));
 
+import * as sdk from "@p2pdotme/sdk/fraud-engine";
 import { processB2BBuyOrder } from "../src/core/b2b-fraud-engine";
 
 const WALLET = "0x2240be4196be8f91f1981d5b3d4086c601612310";
@@ -135,12 +136,17 @@ describe("processB2BBuyOrder + Fingerprint Pro", () => {
   it("settles the log id as null when the engine is unreachable", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
     captureDevice.mockResolvedValue({ status: "failed" });
+    const placeOrder = vi.fn(async () => ({ orderId: "900003", txHash: "0x2" }));
 
-    await processB2BBuyOrder({
-      signer: signer as never,
-      screening: screening as never,
-      placeOrder: (async () => ({ orderId: "900003", txHash: "0x2" })) as never,
-    });
+    // Screening fails closed: no answer, no order.
+    await expect(
+      processB2BBuyOrder({
+        signer: signer as never,
+        screening: screening as never,
+        placeOrder: placeOrder as never,
+      }),
+    ).rejects.toMatchObject({ code: "SCREENING_API_ERROR" });
+    expect(placeOrder).not.toHaveBeenCalled();
 
     await expect(captureDevice.mock.calls[0]?.[0].activityLogId).resolves.toBeNull();
     // It still signed (then the POST failed), so the headers are there.
@@ -233,16 +239,41 @@ describe("processB2BBuyOrder + Fingerprint Pro", () => {
     );
   });
 
-  it("skips the device check when the signer can't sign", async () => {
+  it("skips the device check, and refuses the buy, when the signer can't sign", async () => {
     const placeOrder = vi.fn(async () => ({ orderId: "900004", txHash: "0x3" }));
 
-    await processB2BBuyOrder({
-      signer: { address: WALLET, sendTransaction: vi.fn() } as never,
-      screening: screening as never,
-      placeOrder: placeOrder as never,
-    });
+    await expect(
+      processB2BBuyOrder({
+        signer: { address: WALLET, sendTransaction: vi.fn() } as never,
+        screening: screening as never,
+        placeOrder: placeOrder as never,
+      }),
+    ).rejects.toMatchObject({ code: "SCREENING_SIGNER_MISSING" });
 
     expect(captureDevice).not.toHaveBeenCalled();
-    expect(placeOrder).toHaveBeenCalledTimes(1);
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
+
+  it("lets the device check skip when the fingerprint-log signature is declined", async () => {
+    routeFetch({ approved: true, activity_log_id: 41 });
+    captureDevice.mockResolvedValue({ status: "skipped", reason: "no_screening_signature" });
+    vi.mocked(sdk.getSignedHeaders).mockRejectedValueOnce(
+      Object.assign(new Error("User rejected the request."), { code: 4001 }),
+    );
+    const placeOrder = vi.fn(async () => ({ orderId: "900005", txHash: "0x4" }));
+
+    await expect(
+      processB2BBuyOrder({
+        signer: signer as never,
+        screening: screening as never,
+        placeOrder: placeOrder as never,
+      }),
+    ).rejects.toMatchObject({ code: "SCREENING_SIGN_REJECTED" });
+
+    expect(placeOrder).not.toHaveBeenCalled();
+    // Both promises settle as null, so the check skips instead of waiting forever.
+    const params = captureDevice.mock.calls[0]?.[0];
+    await expect(params.signedHeaders).resolves.toBeNull();
+    await expect(params.activityLogId).resolves.toBeNull();
   });
 });

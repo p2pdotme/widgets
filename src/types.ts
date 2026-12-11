@@ -266,7 +266,8 @@ export interface CheckoutProps {
   // Optional B2B fraud screening. When provided, the widget logs the
   // buy attempt to the fraud engine before invoking `placeOrder`, then
   // links the on-chain orderId back so the merchant app sees the order
-  // as screened+approved. Requires `signer.signMessage`.
+  // as screened+approved. Requires `signer.signMessage`. Fails closed:
+  // `placeOrder` runs only when the engine answers `approved: true`.
   screening?: ScreeningConfig;
 
   // ─── Credit accounting (optional, integrator-agnostic) ──────────────

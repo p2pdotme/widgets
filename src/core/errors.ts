@@ -41,6 +41,9 @@ export type P2PErrorCode =
   | "ROUTING_MISSING_INPUTS"
   | "SCREENING_API_ERROR"
   | "SCREENING_SIGN_REJECTED"
+  | "SCREENING_SIGN_FAILED"
+  | "SCREENING_SIGNER_MISSING"
+  | "SCREENING_CONFIG_ERROR"
   | "SCREENING_REJECTED"
   | "SCREENING_LIVENESS_REQUIRED"
   | "ENCRYPTION_FAILED"
@@ -432,7 +435,7 @@ function isUserRejection(err: unknown): boolean {
     // EIP-1193 user-rejected code
     if (n?.code === 4001 || n?.code === "ACTION_REJECTED") return true;
     const msg = `${n?.shortMessage ?? ""} ${n?.message ?? ""}`;
-    if (/user (?:rejected|denied)|user_?rejected|transaction was rejected|request.+rejected/i.test(msg)) {
+    if (/user (?:rejected|denied|disapproved)|user_?rejected|transaction was rejected|request.+rejected/i.test(msg)) {
       return true;
     }
   }
@@ -752,7 +755,57 @@ export function orderBadStatusError(
   });
 }
 
+const SCREENING_UNAVAILABLE_MESSAGE =
+  "We couldn't verify this order right now, so it wasn't placed. Please try again in a moment.";
+
+const SCREENING_REFUSED_MESSAGE =
+  "This order couldn't be verified, so it wasn't placed. Please contact support if this keeps happening.";
+
+/**
+ * A non-2xx from the screening request. 5xx, 408 and 429 are transient:
+ * `SCREENING_API_ERROR`, retryable. Any other 4xx means the engine refused
+ * this request as built (wrong key or URL, signer/address mismatch, a
+ * denylisted signer), which a plain retry repeats: `SCREENING_CONFIG_ERROR`,
+ * not retryable. A 401 "Signature expired" is the device clock: the widget
+ * signs right before sending and caps the wait well under the engine's
+ * 300 s, so only a clock more than 5 minutes off can expire it. `detail` is
+ * the response body, when read.
+ */
 export function screeningApiError(
+  status: number,
+  endpoint: string,
+  ctx: P2PErrorContext,
+  detail?: string,
+): P2PError {
+  const devMessage = `${endpoint} returned ${status}${detail ? `: ${detail.slice(0, 200)}` : ""}`;
+  if (status === 401 && /signature expired/i.test(detail ?? "")) {
+    return screeningConfigError(
+      `${devMessage} (device clock more than 5 minutes off)`,
+      ctx,
+      undefined,
+      "This order couldn't be verified because this device's clock is wrong. Set the date and time to update automatically, then try again.",
+    );
+  }
+  const refused = status >= 400 && status < 500 && status !== 408 && status !== 429;
+  if (refused) {
+    return screeningConfigError(devMessage, ctx);
+  }
+  return new P2PError({
+    code: "SCREENING_API_ERROR",
+    category: "screening",
+    userMessage: SCREENING_UNAVAILABLE_MESSAGE,
+    devMessage,
+    retryable: true,
+    context: ctx,
+  });
+}
+
+/**
+ * A non-2xx from a fail-open logging call (the fingerprint log, or
+ * link-order after the order is placed). Only ever logged: its message
+ * never claims the order was refused.
+ */
+export function screeningLogError(
   status: number,
   endpoint: string,
   ctx: P2PErrorContext,
@@ -760,10 +813,133 @@ export function screeningApiError(
   return new P2PError({
     code: "SCREENING_API_ERROR",
     category: "screening",
-    userMessage:
-      "Fraud screening is temporarily unavailable. Your order can still proceed.",
-    devMessage: `${endpoint} returned ${status}`,
+    userMessage: "Fraud-engine logging failed; this doesn't affect the order.",
+    devMessage: `${endpoint} returned ${status} (fail-open; the order is unaffected)`,
     retryable: true,
+    context: ctx,
+  });
+}
+
+/**
+ * The screening request can't succeed as set up: the engine refused it
+ * with a 4xx, answered 200 without a decision (wrong URL), or the payload
+ * couldn't be encrypted (bad key, no `crypto.subtle` outside a secure
+ * context). Not retryable; the order is NOT placed.
+ */
+export function screeningConfigError(
+  devMessage: string,
+  ctx: P2PErrorContext,
+  cause?: unknown,
+  userMessage: string = SCREENING_REFUSED_MESSAGE,
+): P2PError {
+  return new P2PError({
+    code: "SCREENING_CONFIG_ERROR",
+    category: "validation",
+    userMessage,
+    devMessage,
+    retryable: false,
+    context: ctx,
+    cause,
+  });
+}
+
+/**
+ * Screening is configured but produced no answer: the request failed or
+ * the response was unreadable. Screening fails closed, so the order is NOT
+ * placed. A P2PError the screening code already classified (a screening or
+ * setup error) passes through; anything else (network, timeout, a body
+ * that isn't JSON) becomes `SCREENING_API_ERROR` with the original error
+ * as `cause`.
+ */
+export function screeningFailedError(
+  err: unknown,
+  ctx: P2PErrorContext,
+): P2PError {
+  const p2p = classifyError(err, ctx);
+  if (
+    err instanceof P2PError &&
+    (p2p.category === "screening" || p2p.category === "validation")
+  ) {
+    return p2p;
+  }
+  return new P2PError({
+    code: "SCREENING_API_ERROR",
+    category: "screening",
+    userMessage: SCREENING_UNAVAILABLE_MESSAGE,
+    devMessage: `Screening request failed (${p2p.code}): ${p2p.message}`,
+    retryable: true,
+    context: p2p.context,
+    cause: err,
+  });
+}
+
+/**
+ * A screening signature (fingerprint log or activity log) wasn't produced.
+ * Only call this with an error from the signing step. A recognised decline
+ * is `SCREENING_SIGN_REJECTED`; any other failure (unsupported method, a
+ * wallet that isn't ready) is `SCREENING_SIGN_FAILED`, so the user isn't
+ * told they declined. Both are retryable; the order is NOT placed.
+ */
+export function screeningSignError(
+  err: unknown,
+  ctx: P2PErrorContext,
+): P2PError {
+  const cause = classifyError(err, ctx);
+  if (cause.code === "WALLET_USER_REJECTED") {
+    return new P2PError({
+      code: "SCREENING_SIGN_REJECTED",
+      category: "screening",
+      userMessage:
+        "Your order wasn't placed. Approve the signature request in your wallet to verify it, then try again.",
+      devMessage: `Screening signature declined: ${cause.message}`,
+      retryable: true,
+      context: cause.context,
+      cause: err,
+    });
+  }
+  // A wallet that can't do personal_sign at all fails the same way every
+  // time, so it isn't offered a retry.
+  const unsupported = isUnsupportedMethod(err);
+  return new P2PError({
+    code: "SCREENING_SIGN_FAILED",
+    category: "screening",
+    userMessage: unsupported
+      ? "Your wallet can't sign the verification request, so the order wasn't placed. Please contact support."
+      : "Your wallet couldn't sign the verification request, so the order wasn't placed. Try again, or contact support if this keeps happening.",
+    devMessage: `Screening signature failed: ${cause.message}`,
+    retryable: !unsupported,
+    context: cause.context,
+    cause: err,
+  });
+}
+
+/** EIP-1193 4200 (unsupported method), however the wallet words it. */
+function isUnsupportedMethod(err: unknown): boolean {
+  for (const node of walkCauseChain(err)) {
+    const n = node as any;
+    if (n?.code === 4200) return true;
+    const msg = `${n?.shortMessage ?? ""} ${n?.message ?? ""}`;
+    if (/(?:method|personal_sign|eth_sign|signMessage)\b[^.]*\bnot supported|unsupported method|does not support (?:the )?(?:personal_sign|signMessage)/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Screening is configured but the host's signer has no `signMessage`, so
+ * the widget can't authenticate to the fraud engine. A host setup bug:
+ * screening fails closed and the order is NOT placed.
+ */
+export function screeningSignerMissingError(ctx: P2PErrorContext): P2PError {
+  return new P2PError({
+    code: "SCREENING_SIGNER_MISSING",
+    category: "validation",
+    userMessage:
+      "This checkout can't verify orders right now. Please contact the site owner.",
+    devMessage:
+      "`screening` is configured but `signer.signMessage` is missing, so the order can't be screened and was not placed. Add `signMessage` to the CheckoutSigner.",
+    retryable: false,
     context: ctx,
   });
 }
@@ -771,8 +947,9 @@ export function screeningApiError(
 /**
  * Backend explicitly rejected the order at the screening gate
  * (`approved=false`). Distinct from `screeningApiError`, which is a
- * fail-open transport-level failure. Carries `reason` so the host can
- * render a tailored message; `restrictedUntil` is set when
+ * transport-level failure (also blocking: screening fails closed).
+ * Carries `reason` so the host can render a tailored message;
+ * `restrictedUntil` is set when
  * `reason==='user_restricted'`.
  */
 export function screeningRejectedError(
