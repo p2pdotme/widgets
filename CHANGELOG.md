@@ -7,6 +7,22 @@ and the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. While
 the package is `0.x`, minor releases may introduce additive prop changes;
 patch releases stay backward-compatible.
 
+## [1.13.0](https://github.com/p2pdotme/widgets/compare/v1.12.0...v1.13.0) (2026-12-11)
+
+
+### Features
+
+* **b2b:** Fingerprint Pro device check on partner buy orders ([#93](https://github.com/p2pdotme/widgets/issues/93)) ([fb2d922](https://github.com/p2pdotme/widgets/commit/fb2d922e4272d0cf899a1d24d30ae04c77b296c5))
+
+### Bug Fixes
+
+* **checkout:** show a decrypt failure as an error, never as the address ([#92](https://github.com/p2pdotme/widgets/issues/92)) ([5fcf40e](https://github.com/p2pdotme/widgets/commit/5fcf40e86e7ee5953335a55ba021c4cceb641b76))
+* **b2b:** look up captureDevice so a host on the old SDK still builds ([#95](https://github.com/p2pdotme/widgets/issues/95)) ([b73b9ad](https://github.com/p2pdotme/widgets/commit/b73b9adc68a549fa13c5605754212ce404b204ce))
+
+### Dependencies
+
+* The SDK is now `@p2p-foundation/sdk` ^1.0.2, still imported as `@p2pdotme/sdk` through an npm alias (was `@p2pdotme/sdk` ^1.2.23). Apps that alias the SDK the same way share one copy with the widgets. A host that still installs the real `@p2pdotme/sdk` 1.3.x builds and checks out as before, without the device check.
+
 ## [1.12.0](https://github.com/p2pdotme/widgets/compare/v1.11.0...v1.12.0) (2026-12-07)
 
 
