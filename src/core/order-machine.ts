@@ -93,6 +93,17 @@ interface OrderState {
   // Unix seconds, from `getAdditionalOrderDetails.acceptedTimestamp`. Used to
   // drive the auto-cancellation countdown on the accepted screen.
   acceptedTimestamp: bigint | null;
+  // When the seller's window to confirm a PAID order closes, in this
+  // device's clock (ms). After it the keeper may cancel the order. Worked out
+  // from chain values only (paid time + the currency's paid window, against
+  // the latest block's time) so a skewed device clock can't shift it. null
+  // until that read lands. Drives the countdown on "Verifying your payment",
+  // which before had no end.
+  paidDeadlineMs: number | null;
+  // Why the order ended up cancelled, so the cancelled screen tells the truth.
+  // Only "not-matched" (no seller ever took it) and "user" (cancelled from
+  // this widget before paying) can promise "you were not charged".
+  cancelReason: CancelReason | null;
   // True if the on-chain price-config fetch failed for the current currency.
   // Lets the widget release the "Pay now" gate without a stuck spinner —
   // the user can still proceed (SDK routing falls back to a 0n fiatAmount,
@@ -131,15 +142,80 @@ interface OrderState {
   livenessError: string | null;
 }
 
+/**
+ * How far a cancelled order got, which decides what the cancelled screen may
+ * say. A BUY order the user marked paid can only be cancelled by the expiry
+ * keeper or an admin; an accepted one also by the user (from any tab). The
+ * copy for the chain-derived reasons is worded to hold for each of those.
+ */
+export type CancelReason = "not-matched" | "window-expired" | "payment-unconfirmed" | "user";
+
+/** The contract's `DEFAULT_PAID_EXPIRY` (OrderProcessorStorage). */
+export const DEFAULT_PAID_EXPIRY_S = 600n;
+
+/**
+ * The seconds a seller has to confirm a PAID order, from the currency's
+ * `getOrderExpiry` config. Mirrors `libOrderProcessorFacet.getOrderExpiresAt`:
+ * a config whose `placedExpiry` is 0 is unset, and all three windows fall back
+ * to the defaults; otherwise `paidExpiry` applies as written.
+ */
+export function paidWindowSeconds(cfg: { placedExpiry: number | bigint; paidExpiry: number | bigint }): bigint {
+  return BigInt(cfg.placedExpiry) === 0n ? DEFAULT_PAID_EXPIRY_S : BigInt(cfg.paidExpiry);
+}
+
+/**
+ * The paid deadline in this device's clock: the time left on chain
+ * (`paidTs + windowS - chainNowS`) added to the local time the chain time was
+ * read at. A device clock that is minutes off therefore doesn't matter.
+ */
+export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: bigint, localNowMs: number): number {
+  // A lagging node can answer with a block older than the paid one; the order
+  // can't have been paid in the future, so never count more than the window.
+  const now = chainNowS > paidTs ? chainNowS : paidTs;
+  return localNowMs + Number(paidTs + windowS - now) * 1000;
+}
+
+const CANCEL_RANK: Record<Exclude<CancelReason, "user">, number> = {
+  "not-matched": 0, "window-expired": 1, "payment-unconfirmed": 2,
+};
+
+/**
+ * The reason to show for a cancel. "user" (cancelled from this widget) wins;
+ * otherwise the furthest stage either source saw, because the chain read can
+ * come from a lagging node or a legacy order with no timestamps, while this
+ * widget may itself have shown the payment details or taken "I've paid".
+ */
+export function strongerCancelReason(fromChain: CancelReason | undefined, phase: CheckoutPhase): CancelReason {
+  if (fromChain === "user") return "user";
+  const fromPhase: Exclude<CancelReason, "user"> =
+    phase === "paid" ? "payment-unconfirmed" : phase === "accepted" ? "window-expired" : "not-matched";
+  if (fromChain === undefined) return fromPhase;
+  return CANCEL_RANK[fromChain] >= CANCEL_RANK[fromPhase] ? fromChain : fromPhase;
+}
+
+/**
+ * Cancel reason from what the chain recorded before the cancel. The Diamond's
+ * cancel zeroes the fee and actual amounts but keeps the accepted / paid
+ * timestamps, so these still say how far the order got.
+ */
+export function cancelReasonFromChain(acceptedTs: bigint, paidTs: bigint): CancelReason {
+  if (paidTs > 0n) return "payment-unconfirmed";
+  if (acceptedTs > 0n) return "window-expired";
+  return "not-matched";
+}
+
 type OrderAction =
   | { type: "PLACING" }
   | { type: "PLACED"; orderId: string; txHash: string }
   | { type: "ACCEPTED"; fiatAmount: bigint; usdcAmount: bigint; currency: string; fee: bigint; actualUsdcAmount: bigint; acceptedTimestamp: bigint }
   | { type: "DECRYPTED_UPI"; upi: string }
   | { type: "DECRYPT_FAILED" }
-  | { type: "PAID" }
+  // `deadlineMs`: the seller's confirm deadline (local clock) once read.
+  | { type: "PAID"; deadlineMs?: number }
   | { type: "COMPLETED" }
-  | { type: "CANCELLED" }
+  // `reason` from the chain when known; otherwise derived from the phase the
+  // order was in when the cancel was seen.
+  | { type: "CANCELLED"; reason?: CancelReason }
   | { type: "ERROR"; message: string; retryable?: boolean }
   // Leave the error screen for the checkout form (non-retryable errors).
   | { type: "ERROR_DISMISSED" }
@@ -178,6 +254,7 @@ export const INITIAL: OrderState = {
   buyPrice: null, smallOrderThreshold: null, smallOrderFixedFee: null,
   fee: null, actualUsdcAmount: null,
   acceptedTimestamp: null,
+  paidDeadlineMs: null, cancelReason: null,
   priceConfigFailed: false,
   credit: null, pendingOrders: null,
   creditOnly: false,
@@ -198,9 +275,19 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     // A failure never replaces an address already on screen: resume and the
     // placed-phase poll can both decrypt, and the loser of that race may fail.
     case "DECRYPT_FAILED": return state.decryptedUpi ? state : { ...state, decryptedUpi: null, decryptFailed: true };
-    case "PAID": return { ...state, phase: "paid", error: null };
+    // A PAID can arrive after an await (the deadline read) that a COMPLETED or
+    // CANCELLED overtook; it must not pull a finished order back to "paid".
+    case "PAID":
+      if (state.phase === "completed" || state.phase === "cancelled") return state;
+      return {
+        ...state, phase: "paid", error: null,
+        paidDeadlineMs: action.deadlineMs ?? state.paidDeadlineMs,
+      };
     case "COMPLETED": return { ...state, phase: "completed" };
-    case "CANCELLED": return { ...state, phase: "cancelled", error: null };
+    case "CANCELLED": return {
+      ...state, phase: "cancelled", error: null,
+      cancelReason: strongerCancelReason(action.reason, state.phase),
+    };
     case "ERROR": return {
       ...state, phase: "error", error: action.message,
       errorRetryable: action.retryable ?? true,
@@ -351,6 +438,58 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  // The order id whose paid deadline has been read. The poll keeps trying
+  // until a read succeeds, then stops.
+  const paidDeadlineSyncedFor = useRef<string | null>(null);
+  // Paid windows by currency (static config, read once per currency), and
+  // failed config reads: after a few, a Diamond without the getter gets the
+  // contract default instead of no countdown at all.
+  const paidWindowByCurrency = useRef(new Map<string, bigint>());
+  const paidWindowReadFailures = useRef(0);
+
+  // The seller's confirm deadline for a PAID order, in this device's clock.
+  // `paidTs` is the order's on-chain paid time: set once and never cleared, so
+  // a non-zero value is right whichever block the node had reached. Returns
+  // undefined when it isn't known yet or a read fails (the poll retries).
+  const readPaidDeadlineMs = useCallback(async (currencyHex: `0x${string}`, paidTs: bigint): Promise<number | undefined> => {
+    if (paidTs <= 0n) return undefined;
+    const readWindow = async (): Promise<bigint> => {
+      const cached = paidWindowByCurrency.current.get(currencyHex);
+      if (cached !== undefined) return cached;
+      try {
+        const cfg = (await publicClient.readContract({
+          address: opts.diamondAddress, abi: DIAMOND_ABI,
+          functionName: "getOrderExpiry", args: [currencyHex, 0],
+        })) as { placedExpiry: number; paidExpiry: number };
+        const windowS = paidWindowSeconds(cfg);
+        paidWindowByCurrency.current.set(currencyHex, windowS);
+        return windowS;
+      } catch (err) {
+        paidWindowReadFailures.current += 1;
+        if (paidWindowReadFailures.current >= 3) return DEFAULT_PAID_EXPIRY_S;
+        throw err;
+      }
+    };
+    try {
+      const [windowS, block] = await Promise.all([
+        readWindow(),
+        publicClient.getBlock({ blockTag: "latest" }),
+      ]);
+      return paidDeadlineLocalMs(paidTs, windowS, block.timestamp, Date.now());
+    } catch {
+      return undefined;
+    }
+  }, [opts.diamondAddress]);
+
+  // Moves to "paid" at once, then adds the deadline when it can be read.
+  const enterPaid = useCallback(async (orderId: string, currencyHex: `0x${string}`, paidTs: bigint) => {
+    dispatch({ type: "PAID" });
+    const deadlineMs = await readPaidDeadlineMs(currencyHex, paidTs);
+    if (deadlineMs === undefined) return;
+    paidDeadlineSyncedFor.current = orderId;
+    dispatch({ type: "PAID", deadlineMs });
+  }, [readPaidDeadlineMs]);
+
   const fetchOrderStatus = useCallback(async () => {
     // Credit-only orders aren't on the Diamond — `state.orderId` is a host-
     // chosen sentinel (e.g. "0" for LotPot's credit-only path). Reading
@@ -391,7 +530,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       if (status === OrderStatus.CANCELLED) {
         if (state.phase !== "cancelled") {
           if (storeKey) removeActiveOrder(storeKey);
-          dispatch({ type: "CANCELLED" });
+          dispatch({
+            type: "CANCELLED",
+            reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
+          });
           opts.onCancel?.(state.orderId);
         }
         return;
@@ -422,8 +564,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         await decryptAndDispatch(o.encUpi, dispatch);
       }
 
-      if (status === OrderStatus.PAID && state.phase !== "paid" && state.phase !== "completed") {
-        dispatch({ type: "PAID" });
+      if (
+        status === OrderStatus.PAID &&
+        state.phase !== "completed" &&
+        (state.phase !== "paid" || paidDeadlineSyncedFor.current !== state.orderId)
+      ) {
+        await enterPaid(state.orderId, o.currency as `0x${string}`, BigInt(d.paidTimestamp ?? 0n));
       }
 
       if (status === OrderStatus.COMPLETED && state.phase !== "completed") {
@@ -432,7 +578,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         opts.onComplete?.(state.orderId);
       }
     } catch {}
-  }, [state.orderId, state.phase, state.acceptedTimestamp, opts.diamondAddress, storeKeyStr]);
+  }, [state.orderId, state.phase, state.acceptedTimestamp, opts.diamondAddress, storeKeyStr, enterPaid]);
 
   // Fire one immediate fetch as soon as we have an orderId (covers the
   // resume-from-localStorage case — no 3s "Finding merchant" flash for orders
@@ -650,7 +796,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
 
       if (status === OrderStatus.CANCELLED) {
         if (storeKey) removeActiveOrder(storeKey);
-        dispatch({ type: "CANCELLED" });
+        dispatch({
+          type: "CANCELLED",
+          reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
+        });
         opts.onCancel?.(orderId);
         return;
       }
@@ -674,7 +823,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         });
         await decryptAndDispatch(o.encUpi, dispatch);
 
-        if (status === OrderStatus.PAID) dispatch({ type: "PAID" });
+        if (status === OrderStatus.PAID) {
+          await enterPaid(orderId, o.currency as `0x${string}`, BigInt(d.paidTimestamp ?? 0n));
+        }
         if (status === OrderStatus.COMPLETED) {
           if (storeKey) removeActiveOrder(storeKey);
           dispatch({ type: "COMPLETED" });
@@ -911,6 +1062,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const data = encodeFunctionData({ abi: DIAMOND_ABI, functionName: "paidBuyOrder", args: [BigInt(state.orderId)] });
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       await publicClient.waitForTransactionReceipt({ hash });
+      // The seller's deadline is added by the paid-phase poll, from the
+      // on-chain paid time.
       dispatch({ type: "PAID" });
     } catch (err: unknown) {
       // Keep the user on the accepted screen so they can retry. Dumping to a
@@ -928,7 +1081,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
 
   const cancelOrder = useCallback(async () => {
     if (!state.orderId) return;
-    if (opts.demo) { dispatch({ type: "CANCELLED" }); opts.onCancel?.(state.orderId); return; }
+    if (opts.demo) { dispatch({ type: "CANCELLED", reason: "user" }); opts.onCancel?.(state.orderId); return; }
     dispatch({ type: "INLINE_ERROR", message: null });
     try {
       const data = encodeFunctionData({
@@ -938,7 +1091,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       await publicClient.waitForTransactionReceipt({ hash });
       if (storeKey) removeActiveOrder(storeKey);
-      dispatch({ type: "CANCELLED" }); opts.onCancel?.(state.orderId);
+      dispatch({ type: "CANCELLED", reason: "user" }); opts.onCancel?.(state.orderId);
     } catch (err: unknown) {
       // Inline-only: keep the accepted-screen context so the user sees what
       // went wrong and can retry / sign in again. The old behavior flipped

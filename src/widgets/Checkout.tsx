@@ -270,6 +270,21 @@ export function Checkout(props: CheckoutProps) {
   // deadline reads as a deadline *to confirm*, not just a deadline to pay.
   const acceptedRemaining = useCountdown(state.phase === "accepted" ? acceptedDeadline : null);
 
+  // The seller's deadline to confirm a paid order (on-chain paid time + the
+  // currency's paid window). Without it the "Verifying your payment" spinner
+  // ran with no end until the protocol cancelled the order minutes later.
+  const paidDeadline = state.paidDeadlineMs;
+  // The hook only drives the once-a-second re-render; the value is computed
+  // here because the hook's state lags one render behind a new deadline, which
+  // would flash the "window closed" panel as the paid screen first appears.
+  useCountdown(state.phase === "paid" ? paidDeadline : null);
+  const paidRemaining = paidDeadline !== null ? Math.max(0, paidDeadline - Date.now()) : 0;
+  const paidWindowClosed = paidDeadline !== null && paidRemaining === 0;
+  // A cancel the user may have paid into: they marked it paid, or the seller
+  // had given them payment details. Never tell them "you were not charged".
+  const cancelledAfterPayDetails =
+    state.cancelReason === "payment-unconfirmed" || state.cancelReason === "window-expired";
+
   // The slim pinned bar exists only to recover a CTA that has scrolled away.
   // Suppressed once the window closes, since `paidBuyOrder` reverts past it —
   // the expired panel in the flow below is what that user needs instead.
@@ -1182,8 +1197,29 @@ export function Checkout(props: CheckoutProps) {
                 </div>
               )}
 
-              {state.phase === "paid" && (
-                <CenterStatus icon={<Spinner />} title="Verifying your payment" subtitle="Confirming receipt. Usually under a minute." />
+              {state.phase === "paid" && !paidWindowClosed && (
+                <CenterStatus
+                  icon={<Spinner />}
+                  title="Verifying your payment"
+                  subtitle={paidDeadline !== null
+                    ? `The seller has ${formatCountdown(paidRemaining)} to confirm they received ${fiatDisplay ? `${state.currency} ${fiatDisplay}` : "your payment"}. Keep this page open.`
+                    : "Waiting for the seller to confirm they received it."}
+                />
+              )}
+
+              {/* The seller's window ran out; the protocol's keeper cancels
+                  the order shortly and the poll moves to the cancelled screen. */}
+              {state.phase === "paid" && paidWindowClosed && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<Spinner />}
+                    title="Seller hasn't confirmed"
+                    subtitle="The time to confirm your payment has run out, so this order will be cancelled shortly. Don't send the money again."
+                    variant="warning"
+                  />
+                  <p style={{ ...S.muted, margin: "0 0 8px" }}>If you sent the money, contact support with this order number.</p>
+                  <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                </div>
               )}
 
               {state.phase === "completed" && (
@@ -1205,7 +1241,26 @@ export function Checkout(props: CheckoutProps) {
 
               {state.phase === "cancelled" && (
                 <div style={{ textAlign: "center" }}>
-                  <CenterStatus icon={<XIcon />} title="Order cancelled" subtitle="You were not charged." variant="danger" />
+                  {state.cancelReason === "payment-unconfirmed" ? (
+                    <CenterStatus
+                      icon={<XIcon />}
+                      title="Payment not confirmed"
+                      subtitle="This order was cancelled before the seller confirmed your payment, so no USDC was sent. If you sent the money, don't send it again: contact support with the order number below."
+                      variant="danger"
+                    />
+                  ) : state.cancelReason === "window-expired" ? (
+                    <CenterStatus
+                      icon={<XIcon />}
+                      title="Order cancelled"
+                      subtitle="This order was cancelled before a payment was confirmed. If you already sent the money, don't send it again: contact support with the order number below."
+                      variant="danger"
+                    />
+                  ) : (
+                    <CenterStatus icon={<XIcon />} title="Order cancelled" subtitle="You were not charged." variant="danger" />
+                  )}
+                  {cancelledAfterPayDetails && (
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                  )}
                   {onClose && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={onClose}>Done</button>}
                 </div>
               )}
