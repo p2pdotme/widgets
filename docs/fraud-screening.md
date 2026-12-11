@@ -141,3 +141,61 @@ when `signMessage` is absent.
 
 Screening can never block a buy on widget-side bugs, but every order needs the
 screening record to be accepted by merchants — so don't ship without it.
+
+---
+
+## 7. Device check (Fingerprint Pro)
+
+From **1.13.0** of `@p2p-foundation/widgets`, `<Checkout>` also runs a
+device check on Pay-now, using
+[Fingerprint Pro](https://fingerprint.com/). p2p.me will require it for every
+partner after the migration window, so plan to upgrade.
+
+**What you do:** upgrade the package and redeploy. No new props, keys or env
+vars.
+
+```bash
+npm install @p2p-foundation/widgets@^1.13.0   # or: bun add / pnpm add / yarn add
+```
+
+Still on `@p2pdotme/widgets`? That package stops at 1.11.0 and never gets the
+device check: switch to `@p2p-foundation/widgets` first (CHANGELOG, 1.12.0).
+
+**Only if your site sends a Content-Security-Policy header**, add:
+
+```
+script-src  https://fpnpmcdn.net
+connect-src https://api.fpjs.io https://*.api.fpjs.io
+worker-src  blob:
+```
+
+If `GET …/fingerprint-pro/config` for your host returns an `endpoints` list
+(a p2p.me proxy host, such as `https://edge.p2p.lol`), also add that host to
+`script-src` and `connect-src`: the check then loads from and talks to it.
+
+Without them the check is skipped (the order still goes through), but your
+traffic will show as "not upgraded" on our side.
+
+**How it behaves**
+
+- It never blocks or slows the order: it runs beside the screening call and
+  the widget never waits for it.
+- No extra wallet prompt: it reuses the signature the screening call already
+  made.
+- p2p.me switches it on and off from our side, per site; nothing ships in your
+  code to change that.
+- Only an event id is sent to p2p.me. The Fingerprint agent itself sends
+  device signals to Fingerprint (through the proxy host, if the config names
+  one); page paths and query strings are hashed before they reach
+  Fingerprint, and only your hostname is kept.
+
+**Verify** (DevTools → Network → Pay-now), in addition to the table in step 4:
+
+| Request | Expected |
+|---|---|
+| `GET …/fingerprint-pro/config?domain=<your host>` | `200 {"enabled": true, …}` once we've switched it on for you (`{"enabled": false}` before that) |
+| request to the config's `endpoints` host, or else `*.fpjs.io` (or `fpnpmcdn.net`) | `200` |
+| `POST …/fingerprint-pro` | `200 {"accepted": true}` |
+
+If `POST …/fingerprint-pro` never appears while config says `enabled: true`,
+check the console for a CSP error and add the lines above.
