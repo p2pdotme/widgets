@@ -44,8 +44,9 @@ type Chain = {
   expiry?: { placedExpiry: number; acceptedExpiry: number; paidExpiry: number };
   fail?: boolean;
   // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no
-  // getter, "empty" = a node answered "0x" (retry).
-  expiryError?: "transport" | "revert" | "empty";
+  // getter, "empty" = a node answered "0x" (retry), "otherRevert" = a bare
+  // "execution reverted" from a node (retry).
+  expiryError?: "transport" | "revert" | "empty" | "otherRevert";
 };
 let chain: Chain;
 const CHAIN_NOW = 1_797_000_000n;
@@ -73,7 +74,11 @@ function wire() {
       case "getOrderExpiry":
         if (chain.expiryError === "transport") throw new Error("request limit reached");
         if (chain.expiryError === "revert") {
-          throw new ContractFunctionRevertedError({ abi: [], functionName: "getOrderExpiry", message: "FunctionNotFound" });
+          // What the prod Diamond answers for a selector it doesn't have.
+          throw new ContractFunctionRevertedError({ abi: [], functionName: "getOrderExpiry", message: "Diamond: Function does not exist" });
+        }
+        if (chain.expiryError === "otherRevert") {
+          throw new ContractFunctionRevertedError({ abi: [], functionName: "getOrderExpiry", message: "execution reverted" });
         }
         if (chain.expiryError === "empty") throw new ContractFunctionZeroDataError({ functionName: "getOrderExpiry" });
         return chain.expiry ?? { placedExpiry: 180, acceptedExpiry: 300, paidExpiry: 300 };
@@ -211,6 +216,29 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
   });
 
+  it("a revert other than 'no such function' is retried, not taken as 'no getter'", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "otherRevert" };
+    const { result } = track();
+    await polls(2);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
+    chain = { ...chain, expiryError: undefined };
+    await polls(1);
+    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeLessThanOrEqual(120_000);
+  });
+
+  it("a paid order whose paid time reads as 0 (node a block behind) keeps asking until it gets one", async () => {
+    chain = { status: 2, placedTimestamp: CHAIN_NOW - 200n, acceptedTimestamp: CHAIN_NOW - 100n, paidTimestamp: 0n };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.phase).toBe("paid");
+    expect(result.current.state.paidDeadlineMs).toBeNull();
+    chain = { ...chain, paidTimestamp: CHAIN_NOW - 30n };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(result.current.state.paidDeadlineMs! - Date.now()).toBeGreaterThan(260_000);
+  });
+
   it("an empty answer from the config getter is retried, not taken as 'no getter'", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
     const { result } = track();
@@ -244,6 +272,23 @@ describe("order poll: waits get an end", () => {
     }
     expect(result.current.state.orderId).toBeNull();
     expect(getActiveOrder(key)).toBeNull();
+  });
+
+  it("leaving the missing-order screen keeps a different, live order in the resume store", async () => {
+    const key = { user: signer.address, chainId: 8453, currency: "BRL", usdcAmount: 50_000_000n };
+    setActiveOrder(key, { orderId: "111", txHash: "0xabc" });
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = renderHook(() =>
+      useOrderMachine({
+        orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND,
+        selectedCurrency: { symbol: "BRL", circleId: 1n } as never,
+        usdcAmount: 50_000_000n,
+      }),
+    );
+    await polls(ORDER_MISSING_AFTER_READS);
+    expect(result.current.state.orderMissing).toBe(true);
+    act(() => result.current.startNewPayment());
+    expect(getActiveOrder(key)?.orderId).toBe("111");
   });
 
   it("'Start a new payment' leaves the missing-order screen for the form", async () => {

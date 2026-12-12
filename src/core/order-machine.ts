@@ -211,6 +211,21 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
   return localNowMs + Number(paidTs + windowS - now) * 1000;
 }
 
+// What the Diamond answers for a selector no facet has: prod reverts with
+// Error("Diamond: Function does not exist"); newer diamonds use
+// FunctionNotFound(bytes4).
+const FUNCTION_NOT_FOUND_SELECTOR = "0x5416eb98";
+export function isMissingFunctionRevert(err: unknown): boolean {
+  if (!(err instanceof BaseError)) return false;
+  const reverted = err.walk((e) => e instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
+  if (!reverted) return false;
+  return (
+    /function does not exist/i.test(reverted.reason ?? "") ||
+    reverted.signature === FUNCTION_NOT_FOUND_SELECTOR ||
+    reverted.data?.errorName === "FunctionNotFound"
+  );
+}
+
 // "user" and "not-matched" both mean no seller ever took the order.
 const CANCEL_RANK: Record<CancelReason, number> = {
   "not-matched": 0, "user": 0, "after-accept": 1, "payment-unconfirmed": 2,
@@ -499,6 +514,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     };
   }, [opts.signer?.address, opts.chainId, opts.selectedCurrency?.symbol, resolvedUsdcAmount]);
   const storeKeyStr = storeKey ? keyFor(storeKey) : null;
+  // Drops the stored resumable order only if it is this one: the store may
+  // hold a different, live order under the same key.
+  const removeStoredOrder = (orderId: string | null) => {
+    if (!storeKey || !orderId) return;
+    if (getActiveOrder(storeKey)?.orderId === orderId) removeActiveOrder(storeKey);
+  };
 
   // Hold a ref to current state so the resumable-store effect can decide
   // whether to attach a stored order without re-firing on every state tick.
@@ -539,12 +560,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         expiryByCurrency.current.set(cacheKey, cfg);
         return cfg;
       } catch (err) {
-        // Only a decoded revert (e.g. the Diamond's FunctionNotFound) means
-        // the getter is absent. An empty "0x" answer can come from a flaky
-        // node, so it is retried like any transport error.
-        const reverted =
-          err instanceof BaseError && err.walk((e) => e instanceof ContractFunctionRevertedError) !== null;
-        if (!reverted) throw err;
+        // Only the Diamond's own "no such function" revert means the getter is
+        // absent. Any other revert, or an empty "0x" answer, can come from a
+        // flaky node, so it is retried like a transport error.
+        if (!isMissingFunctionRevert(err)) throw err;
         const defaults = { placedExpiry: 0, paidExpiry: 0 };
         expiryByCurrency.current.set(cacheKey, defaults);
         return defaults;
@@ -576,11 +595,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Moves to "paid" at once, then adds the deadline when it can be read.
   const enterPaid = useCallback(async (orderId: string, currencyHex: `0x${string}`, paidTs: bigint) => {
     if (stateRef.current.phase !== "paid") dispatch({ type: "PAID" });
-    // A legacy order with no paid time can't get a deadline: stop asking.
-    if (paidTs <= 0n) {
-      paidDeadlineSyncedFor.current = orderId;
-      return;
-    }
+    // No paid time yet: the details read may have hit a node a block
+    // behind the status read. The next poll reads it again (no extra call).
+    if (paidTs <= 0n) return;
     const deadlineMs = await readPaidDeadlineMs(currencyHex, paidTs);
     if (deadlineMs === undefined) return;
     paidDeadlineSyncedFor.current = orderId;
@@ -620,7 +637,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED ||
           emptyOrderReads.current >= ORDER_MISSING_AFTER_READS
         ) {
-          if (storeKey) removeActiveOrder(storeKey);
+          removeStoredOrder(state.orderId);
           dispatch({ type: "RESUMABLE_CLEARED" });
         }
         return;
@@ -719,11 +736,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Fire one immediate fetch as soon as we have an orderId (covers the
   // resume-from-localStorage case — no 3s "Finding merchant" flash for orders
   // that were already accepted before the refresh).
-  const didInitialFetch = useRef(false);
+  const didInitialFetch = useRef<string | null>(null);
   useEffect(() => {
     if (state.creditOnly) return;
-    if (!state.orderId || state.orderId.startsWith("demo") || didInitialFetch.current) return;
-    didInitialFetch.current = true;
+    if (!state.orderId || state.orderId.startsWith("demo") || didInitialFetch.current === state.orderId) return;
+    didInitialFetch.current = state.orderId;
     fetchOrderStatus();
   }, [state.orderId, fetchOrderStatus, state.creditOnly]);
 
@@ -1199,7 +1216,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     try {
       const data = encodeFunctionData({ abi: DIAMOND_ABI, functionName: "paidBuyOrder", args: [BigInt(state.orderId)] });
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
-      await publicClient.waitForTransactionReceipt({ hash });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== "success") throw new Error("The payment confirmation failed on chain");
       // The seller's deadline is added by the paid-phase poll, from the
       // on-chain paid time.
       dispatch({ type: "PAID" });
@@ -1221,7 +1239,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // resume store (only now, so an order that turns up late is still
   // resumable while the screen is open), and return to the form.
   const dropMissingOrder = useCallback(() => {
-    if (stateRef.current.orderMissing && storeKey) removeActiveOrder(storeKey);
+    if (stateRef.current.orderMissing) removeStoredOrder(stateRef.current.orderId);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKeyStr]);
   const startNewPayment = useCallback(() => {
@@ -1243,13 +1261,27 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         functionName: "cancelOrder", args: [BigInt(state.orderId)],
       });
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
-      await publicClient.waitForTransactionReceipt({ hash });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== "success") throw new Error("The cancel transaction failed on chain");
       if (storeKey) removeActiveOrder(storeKey);
       // The poll may have seen the cancel first (it already told the host).
       if (stateRef.current.phase === "cancelled") return;
       // Reason from where the order is now, not when the button was pressed:
-      // a seller may have accepted (payment details on screen) meanwhile.
-      dispatch({ type: "CANCELLED", reason: stateRef.current.phase === "accepted" ? "after-accept" : "user" });
+      // a seller may have accepted meanwhile (maybe seen in another tab), so
+      // ask the chain too, and never claim "not charged" if it was taken.
+      let reason: CancelReason = stateRef.current.phase === "accepted" ? "after-accept" : "user";
+      try {
+        const d = (await publicClient.readContract({
+          address: opts.diamondAddress, abi: DIAMOND_ABI,
+          functionName: "getAdditionalOrderDetails", args: [BigInt(state.orderId)],
+        })) as any;
+        reason = maxCancelReason(reason, cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)));
+      } catch {
+        // The local phase is the best we have.
+      }
+      // Re-read after the await (TS keeps the narrowing from above).
+      if ((stateRef.current.phase as CheckoutPhase) === "cancelled") return;
+      dispatch({ type: "CANCELLED", reason });
       opts.onCancel?.(state.orderId);
     } catch (err: unknown) {
       // The keeper (or another tab) cancelled it first, so the user's cancel
