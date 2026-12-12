@@ -280,6 +280,14 @@ export function Checkout(props: CheckoutProps) {
   useCountdown(state.phase === "paid" ? paidDeadline : null);
   const paidRemaining = paidDeadline !== null ? Math.max(0, paidDeadline - Date.now()) : 0;
   const paidWindowClosed = paidDeadline !== null && paidRemaining === 0;
+  // The matching wait's end: the order's on-chain placed time + the
+  // currency's placed window. After it the protocol cancels an order no
+  // seller took; before this the screen promised "2-3 minutes" and never said
+  // what happens when nobody comes.
+  const placedDeadline = state.placedDeadlineMs;
+  useCountdown(state.phase === "placed" ? placedDeadline : null);
+  const placedRemaining = placedDeadline !== null ? Math.max(0, placedDeadline - Date.now()) : 0;
+  const placedWindowClosed = placedDeadline !== null && placedRemaining === 0;
   // A cancel the user may have paid into: they marked it paid, or the seller
   // had given them payment details. Never tell them "you were not charged".
   const cancelledAfterPayDetails =
@@ -768,9 +776,56 @@ export function Checkout(props: CheckoutProps) {
             <Stepper stepIndex={stepIndex} />
             <div style={{ ...S.card, padding: "32px", marginTop: 16 }}>
 
-              {state.phase === "placed" && (
+              {/* Status reads keep failing: the poll retries, but say so
+                  rather than spin as if nothing were wrong. */}
+              {state.statusUnreachable && ["placed", "accepted", "paid"].includes(state.phase) && (
+                <p role="status" style={{ ...S.faint, textAlign: "center", color: color.warning, margin: "0 0 12px" }}>
+                  Can't reach the network to check this order. Still trying…
+                </p>
+              )}
+
+              {state.phase === "placed" && state.orderMissing && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<XIcon />}
+                    title="Can't find this order"
+                    subtitle={`Order #${state.orderId} isn't on the network this checkout reads, so no seller can take it, and nothing is owed for it. Close this and start a new payment.`}
+                    variant="danger"
+                  />
+                  {onClose && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={onClose}>Close</button>}
+                </div>
+              )}
+
+              {state.phase === "placed" && !state.orderMissing && !placedWindowClosed && (
                 <CenterStatus icon={<PulseDot />} title="Matching your order"
-                  subtitle={`Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. This typically takes 2-3 minutes.`} />
+                  subtitle={placedDeadline !== null
+                    ? `Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. If no one takes it within ${formatCountdown(placedRemaining)}, it's cancelled automatically and you won't be charged.`
+                    : `Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. This usually takes under 3 minutes.`} />
+              )}
+
+              {/* The placed window ran out with no seller. The keeper cancels
+                  it shortly (the poll then shows the cancelled screen); the
+                  user can also cancel it now rather than wait. */}
+              {state.phase === "placed" && !state.orderMissing && placedWindowClosed && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<Spinner />}
+                    title="No seller took this order"
+                    subtitle="It's being cancelled automatically. You haven't been charged and don't need to pay anything for it."
+                    variant="warning"
+                  />
+                  <button
+                    style={{ ...S.secondaryBtn, width: "100%", height: 40, opacity: isCancelling ? 0.6 : 1, cursor: isCancelling ? "wait" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+                    onClick={handleCancelConfirm}
+                    disabled={isCancelling}
+                  >
+                    {isCancelling && <Spinner size={14} />}
+                    Cancel it now
+                  </button>
+                  {state.error && (
+                    <p role="alert" style={{ ...S.faint, color: color.danger, margin: "8px 0 0" }}>{state.error}</p>
+                  )}
+                </div>
               )}
 
               {state.phase === "accepted" && (

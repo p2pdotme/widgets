@@ -93,6 +93,8 @@ describe("paid deadline + cancel reason (pure)", () => {
 // is wrapped so a test can pin the state once the order reaches "paid".
 const override = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
+  // Applied while the demo order sits in "placed" (the matching wait).
+  placed: null as null | Record<string, unknown>,
 }));
 
 vi.mock("../src/core/order-machine", async (importOriginal) => {
@@ -101,6 +103,9 @@ vi.mock("../src/core/order-machine", async (importOriginal) => {
     ...actual,
     useOrderMachine: (opts: Parameters<typeof actual.useOrderMachine>[0]) => {
       const m = actual.useOrderMachine(opts);
+      if (override.placed && m.state.phase === "placed") {
+        return { ...m, state: { ...m.state, ...override.placed } };
+      }
       return override.current && (m.state.phase === "paid" || m.state.phase === "completed")
         ? { ...m, state: { ...m.state, ...override.current } }
         : m;
@@ -227,5 +232,71 @@ describe("Checkout — paid order the seller doesn't confirm", () => {
 
     expect(screen.getByText(/You were not charged/)).toBeInTheDocument();
     expect(screen.queryByText(/^Order #demo\d+$/)).not.toBeInTheDocument();
+  });
+});
+
+// Demo mode sits in "placed" for 5s before the fake accept; these tests stay
+// inside that window and pin the matching-wait state.
+describe("Checkout — matching wait", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+  });
+
+  afterEach(() => {
+    override.placed = null;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function placeOnly() {
+    fireEvent.click(screen.getByRole("button", { name: /pay/i }));
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+    });
+  }
+
+  it("says when an untaken order is cancelled, and that nothing is charged", async () => {
+    override.placed = { placedDeadlineMs: Date.now() + 150_000 };
+    renderCheckout();
+    await placeOnly();
+
+    expect(screen.getByText("Matching your order")).toBeInTheDocument();
+    expect(screen.getByText(/If no one takes it within 2:\d\d, it's cancelled automatically and you won't be charged/)).toBeInTheDocument();
+  });
+
+  it("once the window has passed: no seller took it, nothing to pay, and a way to cancel now", async () => {
+    override.placed = { placedDeadlineMs: Date.now() - 1_000 };
+    renderCheckout();
+    await placeOnly();
+
+    expect(screen.getByText("No seller took this order")).toBeInTheDocument();
+    expect(screen.getByText(/don't need to pay anything/)).toBeInTheDocument();
+    expect(screen.queryByText("Matching your order")).not.toBeInTheDocument();
+
+    override.placed = null;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Cancel it now/i }));
+    });
+    expect(await screen.findByText(/You were not charged/)).toBeInTheDocument();
+  });
+
+  it("an order the network doesn't have fails clearly instead of matching forever", async () => {
+    override.placed = { orderMissing: true };
+    renderCheckout();
+    await placeOnly();
+
+    expect(screen.getByText("Can't find this order")).toBeInTheDocument();
+    expect(screen.queryByText("Matching your order")).not.toBeInTheDocument();
+  });
+
+  it("failing status reads show a notice while the poll keeps trying", async () => {
+    override.placed = { statusUnreachable: true };
+    renderCheckout();
+    await placeOnly();
+
+    expect(screen.getByRole("status")).toHaveTextContent(/Can't reach the network to check this order/);
+    expect(screen.getByText("Matching your order")).toBeInTheDocument();
   });
 });

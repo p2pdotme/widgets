@@ -1,0 +1,184 @@
+// The order poll against a stubbed chain: the waits it now gives an end to.
+//   • Matching (PLACED): ends at placed time + the currency's placed window.
+//     The live keeper cancels unmatched buy orders 181-239s after placement
+//     (85 of 85 checked, 9-11 Dec 2026); the screen used to say only
+//     "typically 2-3 minutes".
+//   • An id the Diamond has no order for reads as PLACED with a zero placed
+//     time and is never cancelled: that used to be "Matching" forever.
+//   • Failing status reads were swallowed silently.
+//   • Paid: ends at paid time + the currency's paid window.
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { renderHook, act } from "@testing-library/react";
+
+const readContract = vi.fn();
+const getBlock = vi.fn();
+
+vi.mock("viem", async () => {
+  const actual = await vi.importActual<typeof import("viem")>("viem");
+  return {
+    ...actual,
+    createPublicClient: vi.fn(() => ({ readContract, getBlock })),
+  };
+});
+
+import { stringToHex } from "viem";
+import {
+  useOrderMachine,
+  ORDER_MISSING_AFTER_READS,
+  STATUS_UNREACHABLE_AFTER_FAILURES,
+} from "../src/core/order-machine";
+
+const DIAMOND = "0x4cad6eC90e65baBec9335cAd728DDC610c316368" as const;
+const BRL = stringToHex("BRL", { size: 32 });
+const signer = {
+  address: "0xe35DccC12404638B4e733881Df6D57D07B5d70E2" as `0x${string}`,
+  sendTransaction: vi.fn(),
+};
+
+type Chain = {
+  status: number;
+  placedTimestamp: bigint;
+  acceptedTimestamp?: bigint;
+  paidTimestamp?: bigint;
+  expiry?: { placedExpiry: number; acceptedExpiry: number; paidExpiry: number };
+  fail?: boolean;
+};
+let chain: Chain;
+const CHAIN_NOW = 1_797_000_000n;
+
+function wire() {
+  readContract.mockImplementation(async ({ functionName }: { functionName: string }) => {
+    if (chain.fail) throw new Error("request limit reached");
+    switch (functionName) {
+      case "getOrdersById":
+        return {
+          status: chain.status,
+          placedTimestamp: chain.placedTimestamp,
+          currency: chain.placedTimestamp === 0n ? `0x${"0".repeat(64)}` : BRL,
+          amount: 50_000_000n,
+          fiatAmount: 295_000_000n,
+          encUpi: "",
+        };
+      case "getAdditionalOrderDetails":
+        return {
+          fixedFeePaid: 0n, tipsPaid: 0n,
+          acceptedTimestamp: chain.acceptedTimestamp ?? 0n,
+          paidTimestamp: chain.paidTimestamp ?? 0n,
+          reserved2: 0n, actualUsdtAmount: 0n, actualFiatAmount: 0n,
+        };
+      case "getOrderExpiry":
+        return chain.expiry ?? { placedExpiry: 180, acceptedExpiry: 300, paidExpiry: 300 };
+      default:
+        throw new Error(`unexpected read ${functionName}`);
+    }
+  });
+  getBlock.mockImplementation(async () => {
+    if (chain.fail) throw new Error("request limit reached");
+    return { timestamp: CHAIN_NOW };
+  });
+}
+
+function track(orderId = "923999") {
+  return renderHook(() =>
+    useOrderMachine({ orderId, signer: signer as never, chainId: 8453, diamondAddress: DIAMOND }),
+  );
+}
+
+/** Lets the initial fetch and `n` 3s polls run. */
+async function polls(n: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  for (let i = 0; i < n; i++) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+  }
+}
+
+describe("order poll: waits get an end", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    readContract.mockReset();
+    getBlock.mockReset();
+    wire();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("a waiting order gets its matching deadline from chain time, not the device clock", async () => {
+    // Placed 60s ago on chain, 180s window → 120s left, measured from now.
+    chain = { status: 0, placedTimestamp: CHAIN_NOW - 60n };
+    const { result } = track();
+    await polls(0);
+    const left = result.current.state.placedDeadlineMs! - Date.now();
+    expect(left).toBeGreaterThan(119_000);
+    expect(left).toBeLessThanOrEqual(120_000);
+    expect(result.current.state.orderMissing).toBe(false);
+  });
+
+  it("a currency with no expiry config gets the contract's 180s default", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 0, acceptedExpiry: 0, paidExpiry: 0 } };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+  });
+
+  it("an id the Diamond has no order for is reported missing after a few reads, not on the first", async () => {
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = track();
+    await polls(ORDER_MISSING_AFTER_READS - 2);
+    expect(result.current.state.orderMissing).toBe(false);
+    await polls(2);
+    expect(result.current.state.orderMissing).toBe(true);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
+  });
+
+  it("a run of failed reads says so on screen, and clears when reads work again", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, fail: true };
+    const { result } = track();
+    await polls(STATUS_UNREACHABLE_AFTER_FAILURES - 2);
+    expect(result.current.state.statusUnreachable).toBe(false);
+    await polls(2);
+    expect(result.current.state.statusUnreachable).toBe(true);
+    chain = { ...chain, fail: false };
+    await polls(1);
+    expect(result.current.state.statusUnreachable).toBe(false);
+  });
+
+  it("a paid order gets the seller's deadline: paid time + the paid window", async () => {
+    chain = {
+      status: 2,
+      placedTimestamp: CHAIN_NOW - 100n,
+      acceptedTimestamp: CHAIN_NOW - 90n,
+      paidTimestamp: CHAIN_NOW - 30n,
+    };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.phase).toBe("paid");
+    const left = result.current.state.paidDeadlineMs! - Date.now();
+    expect(left).toBeGreaterThan(269_000);
+    expect(left).toBeLessThanOrEqual(270_000);
+  });
+
+  it("a cancelled order that had been marked paid is labelled an unconfirmed payment", async () => {
+    chain = {
+      status: 4,
+      placedTimestamp: CHAIN_NOW - 400n,
+      acceptedTimestamp: CHAIN_NOW - 390n,
+      paidTimestamp: CHAIN_NOW - 380n,
+    };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.phase).toBe("cancelled");
+    expect(result.current.state.cancelReason).toBe("payment-unconfirmed");
+  });
+
+  it("an unmatched order the keeper cancelled is 'not matched' (the not-charged copy)", async () => {
+    chain = { status: 4, placedTimestamp: CHAIN_NOW - 200n };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.cancelReason).toBe("not-matched");
+  });
+});
