@@ -1,5 +1,5 @@
 import { useReducer, useCallback, useEffect, useMemo, useRef } from "react";
-import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex } from "viem";
+import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex, BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError } from "viem";
 import { baseSepolia, base } from "viem/chains";
 import {
   decryptPaymentAddress,
@@ -161,7 +161,12 @@ interface OrderState {
  * keeper or an admin; an accepted one also by the user (from any tab). The
  * copy for the chain-derived reasons is worded to hold for each of those.
  */
-export type CancelReason = "not-matched" | "window-expired" | "payment-unconfirmed" | "user";
+//   not-matched         no seller ever took it ("you were not charged")
+//   after-accept        a seller took it and the payment details were shown,
+//                       but no payment was confirmed (expired, or cancelled)
+//   payment-unconfirmed the user marked it paid; the seller never confirmed
+//   user                cancelled from this widget before any seller took it
+export type CancelReason = "not-matched" | "after-accept" | "payment-unconfirmed" | "user";
 
 /** The contract's `DEFAULT_PAID_EXPIRY` (OrderProcessorStorage). */
 export const DEFAULT_PAID_EXPIRY_S = 600n;
@@ -207,7 +212,7 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
 }
 
 const CANCEL_RANK: Record<Exclude<CancelReason, "user">, number> = {
-  "not-matched": 0, "window-expired": 1, "payment-unconfirmed": 2,
+  "not-matched": 0, "after-accept": 1, "payment-unconfirmed": 2,
 };
 
 /**
@@ -219,7 +224,7 @@ const CANCEL_RANK: Record<Exclude<CancelReason, "user">, number> = {
 export function strongerCancelReason(fromChain: CancelReason | undefined, phase: CheckoutPhase): CancelReason {
   if (fromChain === "user") return "user";
   const fromPhase: Exclude<CancelReason, "user"> =
-    phase === "paid" ? "payment-unconfirmed" : phase === "accepted" ? "window-expired" : "not-matched";
+    phase === "paid" ? "payment-unconfirmed" : phase === "accepted" ? "after-accept" : "not-matched";
   if (fromChain === undefined) return fromPhase;
   return CANCEL_RANK[fromChain] >= CANCEL_RANK[fromPhase] ? fromChain : fromPhase;
 }
@@ -231,7 +236,7 @@ export function strongerCancelReason(fromChain: CancelReason | undefined, phase:
  */
 export function cancelReasonFromChain(acceptedTs: bigint, paidTs: bigint): CancelReason {
   if (paidTs > 0n) return "payment-unconfirmed";
-  if (acceptedTs > 0n) return "window-expired";
+  if (acceptedTs > 0n) return "after-accept";
   return "not-matched";
 }
 
@@ -246,6 +251,7 @@ type OrderAction =
   // The matching wait's end (local clock), once read. Placed phase only.
   | { type: "PLACED_DEADLINE"; deadlineMs: number }
   | { type: "ORDER_MISSING"; missing: boolean }
+  | { type: "RESET_MISSING" }
   | { type: "STATUS_REACHABLE"; reachable: boolean }
   | { type: "COMPLETED" }
   // `reason` from the chain when known; otherwise derived from the phase the
@@ -302,8 +308,13 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PLACING": return { ...state, phase: "placing", error: null };
     case "PLACED": return {
       ...state, phase: "placed", orderId: action.orderId, txHash: action.txHash,
-      placedDeadlineMs: null, orderMissing: false,
+      placedDeadlineMs: null, orderMissing: false, statusUnreachable: false,
     };
+    // "Start a new payment" from the can't-find-this-order screen.
+    case "RESET_MISSING":
+      return state.orderMissing
+        ? { ...state, phase: "checkout", orderId: null, txHash: null, orderMissing: false, placedDeadlineMs: null, error: null }
+        : state;
     case "PLACED_DEADLINE": return state.phase === "placed" ? { ...state, placedDeadlineMs: action.deadlineMs } : state;
     case "ORDER_MISSING":
       return state.phase === "placed" && state.orderMissing !== action.missing ? { ...state, orderMissing: action.missing } : state;
@@ -485,11 +496,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // trying until a read succeeds, then stops.
   const paidDeadlineSyncedFor = useRef<string | null>(null);
   const placedDeadlineSyncedFor = useRef<string | null>(null);
-  // Expiry config by currency (static, read once per currency), and failed
-  // config reads: after a few, a Diamond without the getter gets the contract
-  // defaults instead of no countdown at all.
+  // Expiry config by currency (static, read once per currency). A Diamond
+  // without the getter (the call reverts) gets the contract defaults; a
+  // transport error is retried on the next poll instead.
   const expiryByCurrency = useRef(new Map<string, { placedExpiry: number; paidExpiry: number }>());
-  const expiryReadFailures = useRef(0);
   // Consecutive empty / failed status reads (see ORDER_MISSING_AFTER_READS,
   // STATUS_UNREACHABLE_AFTER_FAILURES).
   const emptyOrderReads = useRef(0);
@@ -515,9 +525,13 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         expiryByCurrency.current.set(currencyHex, cfg);
         return cfg;
       } catch (err) {
-        expiryReadFailures.current += 1;
-        if (expiryReadFailures.current >= 3) return { placedExpiry: 0, paidExpiry: 0 };
-        throw err;
+        const reverted =
+          err instanceof BaseError &&
+          err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null;
+        if (!reverted) throw err;
+        const defaults = { placedExpiry: 0, paidExpiry: 0 };
+        expiryByCurrency.current.set(currencyHex, defaults);
+        return defaults;
       }
     };
     try {
@@ -535,6 +549,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   useEffect(() => {
     emptyOrderReads.current = 0;
     failedStatusReads.current = 0;
+    dispatch({ type: "STATUS_REACHABLE", reachable: true });
   }, [state.orderId]);
 
   const readPaidDeadlineMs = useCallback(
@@ -578,7 +593,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // protocol has already expired gets silently dropped here so the
       // user doesn't try to resume a dead order.
       if (state.phase === "checkout") {
-        if (status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED) {
+        const noOrder = status === OrderStatus.PLACED && BigInt(o.placedTimestamp ?? 0n) === 0n;
+        emptyOrderReads.current = noOrder ? emptyOrderReads.current + 1 : 0;
+        if (
+          status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED ||
+          emptyOrderReads.current >= ORDER_MISSING_AFTER_READS
+        ) {
           if (storeKey) removeActiveOrder(storeKey);
           dispatch({ type: "RESUMABLE_CLEARED" });
         }
@@ -609,7 +629,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         const placedTs = BigInt(o.placedTimestamp ?? 0n);
         if (placedTs === 0n) {
           emptyOrderReads.current += 1;
-          if (emptyOrderReads.current >= ORDER_MISSING_AFTER_READS) dispatch({ type: "ORDER_MISSING", missing: true });
+          if (emptyOrderReads.current >= ORDER_MISSING_AFTER_READS) {
+            // Nothing to resume: drop it so the next Pay places a new order.
+            if (storeKey) removeActiveOrder(storeKey);
+            dispatch({ type: "ORDER_MISSING", missing: true });
+          }
         } else {
           emptyOrderReads.current = 0;
           dispatch({ type: "ORDER_MISSING", missing: false });
@@ -665,6 +689,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       }
     } catch {
       // Keep polling; after a run of failures, say so on screen.
+      if (state.phase !== "placed" && state.phase !== "accepted" && state.phase !== "paid") return;
       failedStatusReads.current += 1;
       if (failedStatusReads.current >= STATUS_UNREACHABLE_AFTER_FAILURES) {
         dispatch({ type: "STATUS_REACHABLE", reachable: false });
@@ -885,6 +910,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const o = rawOrder as any;
       const d = details as any;
       const status = Number(o.status) as OrderStatus;
+      failedStatusReads.current = 0;
+      dispatch({ type: "STATUS_REACHABLE", reachable: true });
 
       if (status === OrderStatus.CANCELLED) {
         if (storeKey) removeActiveOrder(storeKey);
@@ -1171,9 +1198,16 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     }
   }, [state.orderId, opts]);
 
+  // Leaves the can't-find-this-order screen for a fresh checkout form.
+  const startNewPayment = useCallback(() => dispatch({ type: "RESET_MISSING" }), []);
+
   const cancelOrder = useCallback(async () => {
     if (!state.orderId) return;
-    if (opts.demo) { dispatch({ type: "CANCELLED", reason: "user" }); opts.onCancel?.(state.orderId); return; }
+    if (opts.demo) {
+      dispatch({ type: "CANCELLED", reason: state.phase === "accepted" ? "after-accept" : "user" });
+      opts.onCancel?.(state.orderId);
+      return;
+    }
     dispatch({ type: "INLINE_ERROR", message: null });
     try {
       const data = encodeFunctionData({
@@ -1183,7 +1217,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       await publicClient.waitForTransactionReceipt({ hash });
       if (storeKey) removeActiveOrder(storeKey);
-      dispatch({ type: "CANCELLED", reason: "user" }); opts.onCancel?.(state.orderId);
+      // From the accepted screen the user has seen the payment details and may
+      // have paid, so never claim "not charged" there.
+      dispatch({ type: "CANCELLED", reason: state.phase === "accepted" ? "after-accept" : "user" });
+      opts.onCancel?.(state.orderId);
     } catch (err: unknown) {
       // Inline-only: keep the accepted-screen context so the user sees what
       // went wrong and can retry / sign in again. The old behavior flipped
@@ -1268,6 +1305,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     handlePlaceOrder,
     markPaid,
     cancelOrder,
+    startNewPayment,
     startLivenessVerification,
     dismissError,
     // Effective order amount + its resolution status, so the widget renders

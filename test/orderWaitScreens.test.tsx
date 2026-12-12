@@ -59,7 +59,7 @@ describe("paid deadline + cancel reason (pure)", () => {
   it("the cancel reason is the furthest stage the chain or this widget saw; 'user' wins", () => {
     // Lagging node / legacy order: chain says not-matched, the widget saw paid.
     expect(strongerCancelReason("not-matched", "paid")).toBe("payment-unconfirmed");
-    expect(strongerCancelReason("window-expired", "paid")).toBe("payment-unconfirmed");
+    expect(strongerCancelReason("after-accept", "paid")).toBe("payment-unconfirmed");
     // Resumed order: the widget was only on "placed", the chain knows it was paid.
     expect(strongerCancelReason("payment-unconfirmed", "placed")).toBe("payment-unconfirmed");
     expect(strongerCancelReason("not-matched", "placed")).toBe("not-matched");
@@ -72,7 +72,7 @@ describe("paid deadline + cancel reason (pure)", () => {
   });
 
   it("CANCELLED from accepted is an expired window; from placed, no match", () => {
-    expect(reducer(accepted, { type: "CANCELLED" }).cancelReason).toBe("window-expired");
+    expect(reducer(accepted, { type: "CANCELLED" }).cancelReason).toBe("after-accept");
     const placed = { ...INITIAL, phase: "placed" as const, orderId: "42" };
     expect(reducer(placed, { type: "CANCELLED" }).cancelReason).toBe("not-matched");
   });
@@ -83,7 +83,7 @@ describe("paid deadline + cancel reason (pure)", () => {
 
   it("reads the reason from the chain's timestamps (a cancel keeps them)", () => {
     expect(cancelReasonFromChain(0n, 0n)).toBe("not-matched");
-    expect(cancelReasonFromChain(1_796_992_938n, 0n)).toBe("window-expired");
+    expect(cancelReasonFromChain(1_796_992_938n, 0n)).toBe("after-accept");
     expect(cancelReasonFromChain(1_796_992_938n, 1_796_992_946n)).toBe("payment-unconfirmed");
   });
 });
@@ -216,7 +216,7 @@ describe("Checkout — paid order the seller doesn't confirm", () => {
   });
 
   it("an accepted order whose window closed tells a user who paid what to do", async () => {
-    override.current = { phase: "cancelled", cancelReason: "window-expired" };
+    override.current = { phase: "cancelled", cancelReason: "after-accept" };
     renderCheckout();
     await reachPaidPhase();
 
@@ -298,5 +298,36 @@ describe("Checkout — matching wait", () => {
 
     expect(screen.getByRole("status")).toHaveTextContent(/Can't reach the network to check this order/);
     expect(screen.getByText("Matching your order")).toBeInTheDocument();
+  });
+});
+
+describe("Checkout — cancelling after the payment details were shown", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("never says 'not charged', and gives the order number for support", async () => {
+    renderCheckout();
+    fireEvent.click(screen.getByRole("button", { name: /pay/i }));
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    await screen.findByText(/Pay exactly/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel order$/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Yes, cancel/i }));
+    });
+
+    expect(await screen.findByText(/cancelled before a payment was confirmed/)).toBeInTheDocument();
+    expect(screen.getByText(/^Order #demo\d+$/)).toBeInTheDocument();
+    expect(screen.queryByText(/You were not charged/)).not.toBeInTheDocument();
   });
 });

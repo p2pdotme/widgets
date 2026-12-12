@@ -21,7 +21,8 @@ vi.mock("viem", async () => {
   };
 });
 
-import { stringToHex } from "viem";
+import { stringToHex, ContractFunctionZeroDataError } from "viem";
+import { setActiveOrder, getActiveOrder } from "../src/core/active-orders-store";
 import {
   useOrderMachine,
   ORDER_MISSING_AFTER_READS,
@@ -42,6 +43,8 @@ type Chain = {
   paidTimestamp?: bigint;
   expiry?: { placedExpiry: number; acceptedExpiry: number; paidExpiry: number };
   fail?: boolean;
+  // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no getter.
+  expiryError?: "transport" | "revert";
 };
 let chain: Chain;
 const CHAIN_NOW = 1_797_000_000n;
@@ -67,6 +70,8 @@ function wire() {
           reserved2: 0n, actualUsdtAmount: 0n, actualFiatAmount: 0n,
         };
       case "getOrderExpiry":
+        if (chain.expiryError === "transport") throw new Error("request limit reached");
+        if (chain.expiryError === "revert") throw new ContractFunctionZeroDataError({ functionName: "getOrderExpiry" });
         return chain.expiry ?? { placedExpiry: 180, acceptedExpiry: 300, paidExpiry: 300 };
       default:
         throw new Error(`unexpected read ${functionName}`);
@@ -180,5 +185,60 @@ describe("order poll: waits get an end", () => {
     const { result } = track();
     await polls(0);
     expect(result.current.state.cancelReason).toBe("not-matched");
+  });
+
+  it("a failed config read is retried, never swapped for the default window", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "transport" };
+    const { result } = track();
+    await polls(4);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
+    chain = { ...chain, expiryError: undefined };
+    await polls(1);
+    // The configured 120s, not the 180s default.
+    const left = result.current.state.placedDeadlineMs! - Date.now();
+    expect(left).toBeGreaterThan(100_000);
+    expect(left).toBeLessThanOrEqual(120_000);
+  });
+
+  it("a Diamond without the config getter gets the contract defaults", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiryError: "revert" };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+  });
+
+  it("a stored resumable id with no order behind it is dropped, so Pay places a new order", async () => {
+    const key = { user: signer.address, chainId: 8453, currency: "BRL", usdcAmount: 50_000_000n };
+    setActiveOrder(key, { orderId: "999999999", txHash: "0xabc" });
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = renderHook(() =>
+      useOrderMachine({
+        signer: signer as never, chainId: 8453, diamondAddress: DIAMOND,
+        selectedCurrency: { symbol: "BRL", circleId: 1n } as never,
+        usdcAmount: 50_000_000n,
+        placeOrder: vi.fn(),
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.state.orderId).toBe("999999999");
+    for (let i = 0; i < ORDER_MISSING_AFTER_READS; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8000);
+      });
+    }
+    expect(result.current.state.orderId).toBeNull();
+    expect(getActiveOrder(key)).toBeNull();
+  });
+
+  it("'Start a new payment' leaves the missing-order screen for the form", async () => {
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = track();
+    await polls(ORDER_MISSING_AFTER_READS);
+    expect(result.current.state.orderMissing).toBe(true);
+    act(() => result.current.startNewPayment());
+    expect(result.current.state.phase).toBe("checkout");
+    expect(result.current.state.orderId).toBeNull();
   });
 });

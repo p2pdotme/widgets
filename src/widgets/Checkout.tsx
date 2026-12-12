@@ -161,7 +161,7 @@ export function Checkout(props: CheckoutProps) {
   }, [dropdownOpen]);
 
   const {
-    state, handlePlaceOrder, markPaid, cancelOrder, startLivenessVerification,
+    state, handlePlaceOrder, markPaid, cancelOrder, startNewPayment, startLivenessVerification,
     dismissError, resolvedUsdcAmount, amountStatus, gate,
   } = useOrderMachine({
     orderId: initialOrderId, placeOrder,
@@ -291,7 +291,7 @@ export function Checkout(props: CheckoutProps) {
   // A cancel the user may have paid into: they marked it paid, or the seller
   // had given them payment details. Never tell them "you were not charged".
   const cancelledAfterPayDetails =
-    state.cancelReason === "payment-unconfirmed" || state.cancelReason === "window-expired";
+    state.cancelReason === "payment-unconfirmed" || state.cancelReason === "after-accept";
 
   // The slim pinned bar exists only to recover a CTA that has scrolled away.
   // Suppressed once the window closes, since `paidBuyOrder` reverts past it —
@@ -789,10 +789,11 @@ export function Checkout(props: CheckoutProps) {
                   <CenterStatus
                     icon={<XIcon />}
                     title="Can't find this order"
-                    subtitle={`Order #${state.orderId} isn't on the network this checkout reads, so no seller can take it, and nothing is owed for it. Close this and start a new payment.`}
+                    subtitle={`Order #${state.orderId} isn't on the network this checkout reads, so no seller can take it, and nothing is owed for it.`}
                     variant="danger"
                   />
-                  {onClose && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={onClose}>Close</button>}
+                  {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
+                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={onClose}>Close</button>}
                 </div>
               )}
 
@@ -1303,7 +1304,7 @@ export function Checkout(props: CheckoutProps) {
                       subtitle="This order was cancelled before the seller confirmed your payment, so no USDC was sent. If you sent the money, don't send it again: contact support with the order number below."
                       variant="danger"
                     />
-                  ) : state.cancelReason === "window-expired" ? (
+                  ) : state.cancelReason === "after-accept" ? (
                     <CenterStatus
                       icon={<XIcon />}
                       title="Order cancelled"
