@@ -1,5 +1,5 @@
 import { useReducer, useCallback, useEffect, useMemo, useRef } from "react";
-import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex, BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError } from "viem";
+import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex, BaseError, ContractFunctionRevertedError } from "viem";
 import { baseSepolia, base } from "viem/chains";
 import {
   decryptPaymentAddress,
@@ -184,7 +184,7 @@ export function placedWindowSeconds(cfg: { placedExpiry: number | bigint }): big
 /** Consecutive empty reads (placed time 0) before an order counts as missing.
  *  The relay waits for the placement to confirm, so a real order shows up at
  *  once; a few reads absorb a load-balanced node that is a block behind. */
-export const ORDER_MISSING_AFTER_READS = 5;
+export const ORDER_MISSING_AFTER_READS = 10;
 /** Consecutive failed status reads before the screen says it can't reach the
  *  network (~15s in the placed phase's 3s poll). */
 export const STATUS_UNREACHABLE_AFTER_FAILURES = 5;
@@ -211,22 +211,26 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
   return localNowMs + Number(paidTs + windowS - now) * 1000;
 }
 
-const CANCEL_RANK: Record<Exclude<CancelReason, "user">, number> = {
-  "not-matched": 0, "after-accept": 1, "payment-unconfirmed": 2,
+// "user" and "not-matched" both mean no seller ever took the order.
+const CANCEL_RANK: Record<CancelReason, number> = {
+  "not-matched": 0, "user": 0, "after-accept": 1, "payment-unconfirmed": 2,
 };
 
+function maxCancelReason(a: CancelReason, b: CancelReason): CancelReason {
+  return CANCEL_RANK[b] > CANCEL_RANK[a] ? b : a;
+}
+
 /**
- * The reason to show for a cancel. "user" (cancelled from this widget) wins;
- * otherwise the furthest stage either source saw, because the chain read can
- * come from a lagging node or a legacy order with no timestamps, while this
- * widget may itself have shown the payment details or taken "I've paid".
+ * The reason to show for a cancel: the furthest stage either source saw,
+ * because the chain read can come from a lagging node or a legacy order with
+ * no timestamps, while this widget may itself have shown the payment details
+ * or taken "I've paid". On a tie the given reason wins ("user" over
+ * "not-matched"). A user cancel never hides that a seller had taken it.
  */
-export function strongerCancelReason(fromChain: CancelReason | undefined, phase: CheckoutPhase): CancelReason {
-  if (fromChain === "user") return "user";
-  const fromPhase: Exclude<CancelReason, "user"> =
+export function strongerCancelReason(given: CancelReason | undefined, phase: CheckoutPhase): CancelReason {
+  const fromPhase: CancelReason =
     phase === "paid" ? "payment-unconfirmed" : phase === "accepted" ? "after-accept" : "not-matched";
-  if (fromChain === undefined) return fromPhase;
-  return CANCEL_RANK[fromChain] >= CANCEL_RANK[fromPhase] ? fromChain : fromPhase;
+  return given === undefined ? fromPhase : maxCancelReason(given, fromPhase);
 }
 
 /**
@@ -338,10 +342,15 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
         paidDeadlineMs: action.deadlineMs ?? state.paidDeadlineMs,
       };
     case "COMPLETED": return { ...state, phase: "completed" };
-    case "CANCELLED": return {
-      ...state, phase: "cancelled", error: null,
-      cancelReason: strongerCancelReason(action.reason, state.phase),
-    };
+    case "CANCELLED": {
+      // A repeat (the poll and the user's own cancel, or two overlapping
+      // reads) may only strengthen the reason already shown, never weaken it.
+      if (state.phase === "cancelled") {
+        const next = action.reason && state.cancelReason ? maxCancelReason(state.cancelReason, action.reason) : state.cancelReason;
+        return next === state.cancelReason ? state : { ...state, cancelReason: next };
+      }
+      return { ...state, phase: "cancelled", error: null, cancelReason: strongerCancelReason(action.reason, state.phase) };
+    }
     case "ERROR": return {
       ...state, phase: "error", error: action.message,
       errorRetryable: action.retryable ?? true,
@@ -423,7 +432,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const chain = opts.chainId === 84532 ? baseSepolia : base;
-  const publicClient = createPublicClient({ chain, transport: http(opts.rpcUrl) });
+  const publicClient = useMemo(
+    () => createPublicClient({ chain, transport: http(opts.rpcUrl) }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [opts.chainId, opts.rpcUrl],
+  );
 
   // ─── Amount resolution ──────────────────────────────────────────────
   // The order amount arrives one of two ways:
@@ -515,22 +528,25 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   ): Promise<number | undefined> => {
     if (startTs <= 0n) return undefined;
     const readConfig = async () => {
-      const cached = expiryByCurrency.current.get(currencyHex);
+      const cacheKey = `${opts.diamondAddress.toLowerCase()}:${currencyHex}`;
+      const cached = expiryByCurrency.current.get(cacheKey);
       if (cached !== undefined) return cached;
       try {
         const cfg = (await publicClient.readContract({
           address: opts.diamondAddress, abi: DIAMOND_ABI,
           functionName: "getOrderExpiry", args: [currencyHex, 0],
         })) as { placedExpiry: number; paidExpiry: number };
-        expiryByCurrency.current.set(currencyHex, cfg);
+        expiryByCurrency.current.set(cacheKey, cfg);
         return cfg;
       } catch (err) {
+        // Only a decoded revert (e.g. the Diamond's FunctionNotFound) means
+        // the getter is absent. An empty "0x" answer can come from a flaky
+        // node, so it is retried like any transport error.
         const reverted =
-          err instanceof BaseError &&
-          err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null;
+          err instanceof BaseError && err.walk((e) => e instanceof ContractFunctionRevertedError) !== null;
         if (!reverted) throw err;
         const defaults = { placedExpiry: 0, paidExpiry: 0 };
-        expiryByCurrency.current.set(currencyHex, defaults);
+        expiryByCurrency.current.set(cacheKey, defaults);
         return defaults;
       }
     };
@@ -544,7 +560,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     } catch {
       return undefined;
     }
-  }, [opts.diamondAddress]);
+  }, [opts.diamondAddress, publicClient]);
   // Counters belong to one order.
   useEffect(() => {
     emptyOrderReads.current = 0;
@@ -559,7 +575,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
 
   // Moves to "paid" at once, then adds the deadline when it can be read.
   const enterPaid = useCallback(async (orderId: string, currencyHex: `0x${string}`, paidTs: bigint) => {
-    dispatch({ type: "PAID" });
+    if (stateRef.current.phase !== "paid") dispatch({ type: "PAID" });
+    // A legacy order with no paid time can't get a deadline: stop asking.
+    if (paidTs <= 0n) {
+      paidDeadlineSyncedFor.current = orderId;
+      return;
+    }
     const deadlineMs = await readPaidDeadlineMs(currencyHex, paidTs);
     if (deadlineMs === undefined) return;
     paidDeadlineSyncedFor.current = orderId;
@@ -630,8 +651,6 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         if (placedTs === 0n) {
           emptyOrderReads.current += 1;
           if (emptyOrderReads.current >= ORDER_MISSING_AFTER_READS) {
-            // Nothing to resume: drop it so the next Pay places a new order.
-            if (storeKey) removeActiveOrder(storeKey);
             dispatch({ type: "ORDER_MISSING", missing: true });
           }
         } else {
@@ -712,7 +731,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (pollingRef.current) clearInterval(pollingRef.current);
     if (!state.orderId || state.orderId.startsWith("demo")) return;
     let interval: number | null = null;
-    if (state.phase === "placed") interval = 3000;
+    if (state.phase === "placed") interval = state.orderMissing ? 15000 : 3000;
     else if (state.phase === "accepted") interval = 15000;
     else if (state.phase === "paid") interval = 10000;
     // Slower poll while the user holds the resumable order on the form —
@@ -720,7 +739,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     else if (state.phase === "checkout") interval = 8000;
     if (interval) pollingRef.current = setInterval(fetchOrderStatus, interval);
     return () => { if (pollingRef.current) clearInterval(pollingRef.current); };
-  }, [state.phase, state.orderId, fetchOrderStatus]);
+  }, [state.phase, state.orderId, state.orderMissing, fetchOrderStatus]);
 
   // Attach (or detach) a resumable order whenever the composite store key
   // changes — currency switch, amount edit, signer rotation. Gated on
@@ -1198,8 +1217,17 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     }
   }, [state.orderId, opts]);
 
-  // Leaves the can't-find-this-order screen for a fresh checkout form.
-  const startNewPayment = useCallback(() => dispatch({ type: "RESET_MISSING" }), []);
+  // Leaving the can't-find-this-order screen: drop the dead id from the
+  // resume store (only now, so an order that turns up late is still
+  // resumable while the screen is open), and return to the form.
+  const dropMissingOrder = useCallback(() => {
+    if (stateRef.current.orderMissing && storeKey) removeActiveOrder(storeKey);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storeKeyStr]);
+  const startNewPayment = useCallback(() => {
+    dropMissingOrder();
+    dispatch({ type: "RESET_MISSING" });
+  }, [dropMissingOrder]);
 
   const cancelOrder = useCallback(async () => {
     if (!state.orderId) return;
@@ -1217,11 +1245,16 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       await publicClient.waitForTransactionReceipt({ hash });
       if (storeKey) removeActiveOrder(storeKey);
-      // From the accepted screen the user has seen the payment details and may
-      // have paid, so never claim "not charged" there.
-      dispatch({ type: "CANCELLED", reason: state.phase === "accepted" ? "after-accept" : "user" });
+      // The poll may have seen the cancel first (it already told the host).
+      if (stateRef.current.phase === "cancelled") return;
+      // Reason from where the order is now, not when the button was pressed:
+      // a seller may have accepted (payment details on screen) meanwhile.
+      dispatch({ type: "CANCELLED", reason: stateRef.current.phase === "accepted" ? "after-accept" : "user" });
       opts.onCancel?.(state.orderId);
     } catch (err: unknown) {
+      // The keeper (or another tab) cancelled it first, so the user's cancel
+      // reverted: that is the outcome they wanted, not an error.
+      if (stateRef.current.phase === "cancelled") return;
       // Inline-only: keep the accepted-screen context so the user sees what
       // went wrong and can retry / sign in again. The old behavior flipped
       // phase to "error" and blanked the modal.
@@ -1306,6 +1339,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     markPaid,
     cancelOrder,
     startNewPayment,
+    dropMissingOrder,
     startLivenessVerification,
     dismissError,
     // Effective order amount + its resolution status, so the widget renders

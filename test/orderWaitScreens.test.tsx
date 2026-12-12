@@ -56,14 +56,16 @@ describe("paid deadline + cancel reason (pure)", () => {
     expect(paidDeadlineLocalMs(1000n, 300n, 980n, 5_000_000)).toBe(5_000_000 + 300_000);
   });
 
-  it("the cancel reason is the furthest stage the chain or this widget saw; 'user' wins", () => {
+  it("the cancel reason is the furthest stage the chain or this widget saw", () => {
     // Lagging node / legacy order: chain says not-matched, the widget saw paid.
     expect(strongerCancelReason("not-matched", "paid")).toBe("payment-unconfirmed");
     expect(strongerCancelReason("after-accept", "paid")).toBe("payment-unconfirmed");
     // Resumed order: the widget was only on "placed", the chain knows it was paid.
     expect(strongerCancelReason("payment-unconfirmed", "placed")).toBe("payment-unconfirmed");
     expect(strongerCancelReason("not-matched", "placed")).toBe("not-matched");
-    expect(strongerCancelReason("user", "accepted")).toBe("user");
+    // A user cancel never hides that a seller had taken the order.
+    expect(strongerCancelReason("user", "accepted")).toBe("after-accept");
+    expect(strongerCancelReason("user", "placed")).toBe("user");
   });
 
   it("CANCELLED from the paid phase is an unconfirmed payment, never 'not charged'", () => {
@@ -77,8 +79,19 @@ describe("paid deadline + cancel reason (pure)", () => {
     expect(reducer(placed, { type: "CANCELLED" }).cancelReason).toBe("not-matched");
   });
 
-  it("an explicit reason wins over the phase", () => {
-    expect(reducer(accepted, { type: "CANCELLED", reason: "user" }).cancelReason).toBe("user");
+  it("a user cancel before any match says 'user'; after a match it can't claim 'not charged'", () => {
+    const placed = { ...INITIAL, phase: "placed" as const, orderId: "42" };
+    expect(reducer(placed, { type: "CANCELLED", reason: "user" }).cancelReason).toBe("user");
+    expect(reducer(accepted, { type: "CANCELLED", reason: "user" }).cancelReason).toBe("after-accept");
+  });
+
+  it("a repeat CANCELLED only strengthens the reason, never weakens it", () => {
+    const paid = reducer(accepted, { type: "PAID" });
+    const first = reducer(paid, { type: "CANCELLED" });
+    expect(reducer(first, { type: "CANCELLED", reason: "not-matched" })).toBe(first);
+    const placed = { ...INITIAL, phase: "placed" as const, orderId: "42" };
+    const weak = reducer(placed, { type: "CANCELLED", reason: "not-matched" });
+    expect(reducer(weak, { type: "CANCELLED", reason: "payment-unconfirmed" }).cancelReason).toBe("payment-unconfirmed");
   });
 
   it("reads the reason from the chain's timestamps (a cancel keeps them)", () => {

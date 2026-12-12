@@ -21,7 +21,7 @@ vi.mock("viem", async () => {
   };
 });
 
-import { stringToHex, ContractFunctionZeroDataError } from "viem";
+import { stringToHex, ContractFunctionRevertedError, ContractFunctionZeroDataError } from "viem";
 import { setActiveOrder, getActiveOrder } from "../src/core/active-orders-store";
 import {
   useOrderMachine,
@@ -43,8 +43,9 @@ type Chain = {
   paidTimestamp?: bigint;
   expiry?: { placedExpiry: number; acceptedExpiry: number; paidExpiry: number };
   fail?: boolean;
-  // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no getter.
-  expiryError?: "transport" | "revert";
+  // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no
+  // getter, "empty" = a node answered "0x" (retry).
+  expiryError?: "transport" | "revert" | "empty";
 };
 let chain: Chain;
 const CHAIN_NOW = 1_797_000_000n;
@@ -71,7 +72,10 @@ function wire() {
         };
       case "getOrderExpiry":
         if (chain.expiryError === "transport") throw new Error("request limit reached");
-        if (chain.expiryError === "revert") throw new ContractFunctionZeroDataError({ functionName: "getOrderExpiry" });
+        if (chain.expiryError === "revert") {
+          throw new ContractFunctionRevertedError({ abi: [], functionName: "getOrderExpiry", message: "FunctionNotFound" });
+        }
+        if (chain.expiryError === "empty") throw new ContractFunctionZeroDataError({ functionName: "getOrderExpiry" });
         return chain.expiry ?? { placedExpiry: 180, acceptedExpiry: 300, paidExpiry: 300 };
       default:
         throw new Error(`unexpected read ${functionName}`);
@@ -205,6 +209,16 @@ describe("order poll: waits get an end", () => {
     const { result } = track();
     await polls(0);
     expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+  });
+
+  it("an empty answer from the config getter is retried, not taken as 'no getter'", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
+    const { result } = track();
+    await polls(2);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
+    chain = { ...chain, expiryError: undefined };
+    await polls(1);
+    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeLessThanOrEqual(120_000);
   });
 
   it("a stored resumable id with no order behind it is dropped, so Pay places a new order", async () => {

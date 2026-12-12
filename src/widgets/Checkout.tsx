@@ -161,7 +161,7 @@ export function Checkout(props: CheckoutProps) {
   }, [dropdownOpen]);
 
   const {
-    state, handlePlaceOrder, markPaid, cancelOrder, startNewPayment, startLivenessVerification,
+    state, handlePlaceOrder, markPaid, cancelOrder, startNewPayment, dropMissingOrder, startLivenessVerification,
     dismissError, resolvedUsdcAmount, amountStatus, gate,
   } = useOrderMachine({
     orderId: initialOrderId, placeOrder,
@@ -793,7 +793,8 @@ export function Checkout(props: CheckoutProps) {
                     variant="danger"
                   />
                   {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
-                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={onClose}>Close</button>}
+                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={() => { dropMissingOrder(); onClose(); }}>Close</button>}
+                  {!hasPlaceOrder && !onClose && <p style={{ ...S.muted, margin: "8px 0 0" }}>You can leave this page.</p>}
                 </div>
               )}
 
