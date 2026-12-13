@@ -630,7 +630,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
 
   // Moves to "paid" at once, then adds the deadline when it can be read.
   const enterPaid = useCallback(async (orderId: string, currencyHex: `0x${string}`, paidTs: bigint) => {
-    if (stateRef.current.phase !== "paid") dispatch({ type: "PAID" });
+    if (stateRef.current.orderId !== orderId) return;
+    if (stateRef.current.phase !== "paid") dispatch({ type: "PAID", orderId });
     // No paid time yet: the details read may have hit a node a block
     // behind the status read. The next poll reads it again (no extra call).
     if (paidTs <= 0n) return;
@@ -646,11 +647,16 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     // getOrdersById against it would revert. Skip entirely.
     if (state.creditOnly) return;
     if (!state.orderId || state.orderId.startsWith("demo")) return;
+    const readFor = state.orderId;
+    const stale = () => stateRef.current.orderId !== readFor;
     try {
       const [rawOrder, details] = await Promise.all([
         publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getOrdersById", args: [BigInt(state.orderId)] }),
         publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getAdditionalOrderDetails", args: [BigInt(state.orderId)] }),
       ]);
+      // The user may have left this order meanwhile ("Start a new payment"):
+      // its answer must not land on the form or on the next order.
+      if (stale()) return;
       const o = rawOrder as any;
       const d = details as any;
       const status = Number(o.status) as OrderStatus;
@@ -740,6 +746,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           acceptedTimestamp: acceptedTs,
         });
         await decryptAndDispatch(o.encUpi, dispatch);
+        if (stale()) return;
       }
 
       if (
@@ -757,6 +764,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       }
     } catch {
       // Keep polling; after a run of failures, say so on screen.
+      if (stale()) return;
       if (state.phase !== "placed" && state.phase !== "accepted" && state.phase !== "paid") return;
       failedStatusReads.current += 1;
       if (failedStatusReads.current >= STATUS_UNREACHABLE_AFTER_FAILURES) {
@@ -1295,7 +1303,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (!state.orderId) return;
     if (opts.demo) {
       dispatch({ type: "CANCELLED", reason: stateRef.current.phase === "accepted" ? "after-accept" : "user" });
-      opts.onCancel?.(state.orderId);
+      tellHostEnd("cancel", state.orderId);
       return;
     }
     dispatch({ type: "INLINE_ERROR", message: null });

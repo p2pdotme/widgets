@@ -45,6 +45,8 @@ type Chain = {
   paidTimestamp?: bigint;
   expiry?: { placedExpiry: number; acceptedExpiry: number; paidExpiry: number };
   fail?: boolean;
+  // Reads answer after this long, from the chain state when they were sent.
+  delayMs?: number;
   // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no
   // getter, "empty" = a node answered "0x" (retry), "otherRevert" = a bare
   // "execution reverted" from a node (retry).
@@ -57,6 +59,17 @@ const MISSING_POLLS = Math.max(ORDER_MISSING_AFTER_READS, Math.ceil(ORDER_MISSIN
 
 function wire() {
   readContract.mockImplementation(async ({ functionName }: { functionName: string }) => {
+    const sent = chain;
+    if (sent.delayMs) await new Promise((r) => setTimeout(r, sent.delayMs));
+    const chainNow = chain;
+    chain = sent;
+    try {
+      return answer(functionName);
+    } finally {
+      chain = chainNow;
+    }
+  });
+  const answer = (functionName: string) => {
     if (chain.fail) throw new Error("request limit reached");
     switch (functionName) {
       case "getOrdersById":
@@ -89,7 +102,7 @@ function wire() {
       default:
         throw new Error(`unexpected read ${functionName}`);
     }
-  });
+  };
   getBlock.mockImplementation(async () => {
     if (chain.fail) throw new Error("request limit reached");
     return { timestamp: CHAIN_NOW };
@@ -334,6 +347,24 @@ describe("order poll: waits get an end", () => {
     const left = result.current.state.paidDeadlineMs! - Date.now();
     expect(left).toBeGreaterThan(299_000);
     expect(left).toBeLessThanOrEqual(300_000);
+  });
+
+  it("a read of the old order still in flight when the user leaves the missing screen doesn't land on the form", async () => {
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = track();
+    await polls(MISSING_POLLS);
+    expect(result.current.state.orderMissing).toBe(true);
+    // The order shows up as ACCEPTED, but that answer is slow (12s).
+    chain = { status: 1, placedTimestamp: CHAIN_NOW - 200n, acceptedTimestamp: CHAIN_NOW - 10n, delayMs: 12_000 };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    act(() => result.current.startNewPayment());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(result.current.state.phase).toBe("checkout");
+    expect(result.current.state.orderId).toBeNull();
   });
 
   it("'Start a new payment' leaves the missing-order screen for the form, with no onCancel (nothing was cancelled)", async () => {

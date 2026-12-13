@@ -329,9 +329,10 @@ export interface CheckoutProps {
    *  Always a `P2PError` (subclass of `Error`) — narrow on `err.code` for
    *  branching, or read `err.userMessage` for jargon-free copy. */
   onError?: (error: Error) => void;
-  /** Fires once when the order is cancelled on chain (by the user, the
-   *  keeper, or another tab). Not for an order id the Diamond has no order
-   *  for: the "Can't find this order" screen ends with no callback. */
+  /** Fires once when the order is cancelled (on chain by the user, the
+   *  keeper or another tab; or a demo cancel). Not for an order id the
+   *  Diamond has no order for: the "Can't find this order" screen ends with
+   *  no callback. */
   onCancel?: (orderId: string) => void;
   onClose?: () => void;
 }
