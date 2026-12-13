@@ -339,7 +339,7 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
       return state.phase === "placed" && state.orderMissing !== action.missing ? { ...state, orderMissing: action.missing } : state;
     case "STATUS_REACHABLE": return state.statusUnreachable === !action.reachable ? state : { ...state, statusUnreachable: !action.reachable };
     case "ACCEPTED": return {
-      ...state, phase: "accepted",
+      ...state, phase: "accepted", orderMissing: false,
       fiatAmount: action.fiatAmount, usdcAmount: action.usdcAmount, currency: action.currency,
       fee: action.fee, actualUsdcAmount: action.actualUsdcAmount,
       acceptedTimestamp: action.acceptedTimestamp,
@@ -353,7 +353,7 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PAID":
       if (state.phase === "completed" || state.phase === "cancelled") return state;
       return {
-        ...state, phase: "paid", error: null,
+        ...state, phase: "paid", error: null, orderMissing: false,
         paidDeadlineMs: action.deadlineMs ?? state.paidDeadlineMs,
       };
     case "COMPLETED": return { ...state, phase: "completed" };
@@ -364,7 +364,7 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
         const next = action.reason && state.cancelReason ? maxCancelReason(state.cancelReason, action.reason) : state.cancelReason;
         return next === state.cancelReason ? state : { ...state, cancelReason: next };
       }
-      return { ...state, phase: "cancelled", error: null, cancelReason: strongerCancelReason(action.reason, state.phase) };
+      return { ...state, phase: "cancelled", error: null, orderMissing: false, cancelReason: strongerCancelReason(action.reason, state.phase) };
     }
     case "ERROR": return {
       ...state, phase: "error", error: action.message,
@@ -525,6 +525,15 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // whether to attach a stored order without re-firing on every state tick.
   const stateRef = useRef(state);
   stateRef.current = state;
+  // The host hears an order's end once, even when the poll and the user's
+  // own cancel (or two overlapping reads) both see it.
+  const hostToldEndOf = useRef<string | null>(null);
+  const tellHostEnd = (kind: "cancel" | "complete", orderId: string) => {
+    if (hostToldEndOf.current === orderId) return;
+    hostToldEndOf.current = orderId;
+    if (kind === "cancel") opts.onCancel?.(orderId);
+    else opts.onComplete?.(orderId);
+  };
 
   // The order id whose paid / placed deadline has been read. The poll keeps
   // trying until a read succeeds, then stops.
@@ -570,12 +579,15 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       }
     };
     try {
+      // Local time from before the reads: a slow answer then shortens the
+      // countdown a little rather than stretching it past the chain's end.
+      const localStart = Date.now();
       const [cfg, block] = await Promise.all([
         readConfig(),
         publicClient.getBlock({ blockTag: "latest" }),
       ]);
       const windowS = which === "paid" ? paidWindowSeconds(cfg) : placedWindowSeconds(cfg);
-      return paidDeadlineLocalMs(startTs, windowS, block.timestamp, Date.now());
+      return paidDeadlineLocalMs(startTs, windowS, block.timestamp, localStart);
     } catch {
       return undefined;
     }
@@ -650,12 +662,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
 
       if (status === OrderStatus.CANCELLED) {
         if (state.phase !== "cancelled") {
-          if (storeKey) removeActiveOrder(storeKey);
+          removeStoredOrder(state.orderId);
           dispatch({
             type: "CANCELLED",
             reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
           });
-          opts.onCancel?.(state.orderId);
+          tellHostEnd("cancel", state.orderId);
         }
         return;
       }
@@ -719,9 +731,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       }
 
       if (status === OrderStatus.COMPLETED && state.phase !== "completed") {
-        if (storeKey) removeActiveOrder(storeKey);
+        removeStoredOrder(state.orderId);
         dispatch({ type: "COMPLETED" });
-        opts.onComplete?.(state.orderId);
+        tellHostEnd("complete", state.orderId);
       }
     } catch {
       // Keep polling; after a run of failures, say so on screen.
@@ -950,12 +962,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       dispatch({ type: "STATUS_REACHABLE", reachable: true });
 
       if (status === OrderStatus.CANCELLED) {
-        if (storeKey) removeActiveOrder(storeKey);
+        removeStoredOrder(orderId);
         dispatch({
           type: "CANCELLED",
           reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
         });
-        opts.onCancel?.(orderId);
+        tellHostEnd("cancel", orderId);
         return;
       }
 
@@ -982,9 +994,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           await enterPaid(orderId, o.currency as `0x${string}`, BigInt(d.paidTimestamp ?? 0n));
         }
         if (status === OrderStatus.COMPLETED) {
-          if (storeKey) removeActiveOrder(storeKey);
+          removeStoredOrder(orderId);
           dispatch({ type: "COMPLETED" });
-          opts.onComplete?.(orderId);
+          tellHostEnd("complete", orderId);
         }
       }
     } catch {
@@ -1263,7 +1275,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== "success") throw new Error("The cancel transaction failed on chain");
-      if (storeKey) removeActiveOrder(storeKey);
+      removeStoredOrder(state.orderId);
       // The poll may have seen the cancel first (it already told the host).
       if (stateRef.current.phase === "cancelled") return;
       // Reason from where the order is now, not when the button was pressed:
@@ -1282,11 +1294,27 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // Re-read after the await (TS keeps the narrowing from above).
       if ((stateRef.current.phase as CheckoutPhase) === "cancelled") return;
       dispatch({ type: "CANCELLED", reason });
-      opts.onCancel?.(state.orderId);
+      tellHostEnd("cancel", state.orderId);
     } catch (err: unknown) {
       // The keeper (or another tab) cancelled it first, so the user's cancel
-      // reverted: that is the outcome they wanted, not an error.
+      // reverted: that is the outcome they wanted, not an error. The poll
+      // may not have seen it yet ("Cancel it now" races the keeper), so ask.
       if (stateRef.current.phase === "cancelled") return;
+      try {
+        const [o, d] = (await Promise.all([
+          publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getOrdersById", args: [BigInt(state.orderId)] }),
+          publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getAdditionalOrderDetails", args: [BigInt(state.orderId)] }),
+        ])) as [any, any];
+        if (Number(o.status) === OrderStatus.CANCELLED) {
+          removeStoredOrder(state.orderId);
+          dispatch({ type: "CANCELLED", reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)) });
+          tellHostEnd("cancel", state.orderId);
+          return;
+        }
+      } catch {
+        // Fall through to the error.
+      }
+      if ((stateRef.current.phase as CheckoutPhase) === "cancelled") return;
       // Inline-only: keep the accepted-screen context so the user sees what
       // went wrong and can retry / sign in again. The old behavior flipped
       // phase to "error" and blanked the modal.

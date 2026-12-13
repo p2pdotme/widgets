@@ -291,6 +291,27 @@ describe("order poll: waits get an end", () => {
     expect(getActiveOrder(key)?.orderId).toBe("111");
   });
 
+  it("'Cancel it now' losing the race to the keeper ends on the cancelled screen, not an error, and tells the host once", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW - 200n };
+    const onCancel = vi.fn();
+    const { result } = renderHook(() =>
+      useOrderMachine({ orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, onCancel }),
+    );
+    await polls(0);
+    expect(result.current.state.phase).toBe("placed");
+    // The keeper cancels first; the user's cancel tx then fails.
+    chain = { ...chain, status: 4 };
+    signer.sendTransaction.mockRejectedValueOnce(new Error("execution reverted: OrderStatusInvalid"));
+    await act(async () => {
+      await result.current.cancelOrder();
+    });
+    expect(result.current.state.phase).toBe("cancelled");
+    expect(result.current.state.error).toBeNull();
+    expect(result.current.state.cancelReason).toBe("not-matched");
+    await polls(2);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("'Start a new payment' leaves the missing-order screen for the form", async () => {
     chain = { status: 0, placedTimestamp: 0n };
     const { result } = track();
