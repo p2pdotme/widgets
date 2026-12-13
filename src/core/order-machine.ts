@@ -181,10 +181,13 @@ export function placedWindowSeconds(cfg: { placedExpiry: number | bigint }): big
   return BigInt(cfg.placedExpiry) === 0n ? DEFAULT_PLACED_EXPIRY_S : BigInt(cfg.placedExpiry);
 }
 
-/** Consecutive empty reads (placed time 0) before an order counts as missing.
- *  The relay waits for the placement to confirm, so a real order shows up at
- *  once; a few reads absorb a load-balanced node that is a block behind. */
+/** An order counts as missing only after this many consecutive empty reads
+ *  (placed time 0) spanning at least ORDER_MISSING_AFTER_MS. A real order
+ *  shows up at once (the relay waits for the placement to confirm); the span
+ *  rides out a load-balanced node that lags, and is the matching window, so
+ *  an order that does turn up later has already been cancelled unmatched. */
 export const ORDER_MISSING_AFTER_READS = 10;
+export const ORDER_MISSING_AFTER_MS = 180_000;
 /** Consecutive failed status reads before the screen says it can't reach the
  *  network (~15s in the placed phase's 3s poll). */
 export const STATUS_UNREACHABLE_AFTER_FAILURES = 5;
@@ -549,6 +552,21 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Consecutive empty / failed status reads (see ORDER_MISSING_AFTER_READS,
   // STATUS_UNREACHABLE_AFTER_FAILURES).
   const emptyOrderReads = useRef(0);
+  const firstEmptyReadAt = useRef(0);
+  // Counts one status read; true once the order has read as absent for long
+  // enough to call it missing.
+  const countEmptyRead = (empty: boolean): boolean => {
+    if (!empty) {
+      emptyOrderReads.current = 0;
+      return false;
+    }
+    if (emptyOrderReads.current === 0) firstEmptyReadAt.current = Date.now();
+    emptyOrderReads.current += 1;
+    return (
+      emptyOrderReads.current >= ORDER_MISSING_AFTER_READS &&
+      Date.now() - firstEmptyReadAt.current >= ORDER_MISSING_AFTER_MS
+    );
+  };
   const failedStatusReads = useRef(0);
 
   // A wait's end in this device's clock: `startTs` (the order's on-chain
@@ -561,7 +579,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   ): Promise<number | undefined> => {
     if (startTs <= 0n) return undefined;
     const readConfig = async () => {
-      const cacheKey = `${opts.diamondAddress.toLowerCase()}:${currencyHex}`;
+      const cacheKey = `${opts.chainId}:${opts.diamondAddress.toLowerCase()}:${currencyHex}`;
       const cached = expiryByCurrency.current.get(cacheKey);
       if (cached !== undefined) return cached;
       try {
@@ -594,7 +612,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     } catch {
       return undefined;
     }
-  }, [opts.diamondAddress, publicClient]);
+  }, [opts.diamondAddress, opts.chainId, publicClient]);
   // Counters belong to one order.
   useEffect(() => {
     emptyOrderReads.current = 0;
@@ -647,11 +665,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // user doesn't try to resume a dead order.
       if (state.phase === "checkout") {
         const noOrder = status === OrderStatus.PLACED && BigInt(o.placedTimestamp ?? 0n) === 0n;
-        emptyOrderReads.current = noOrder ? emptyOrderReads.current + 1 : 0;
-        if (
-          status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED ||
-          emptyOrderReads.current >= ORDER_MISSING_AFTER_READS
-        ) {
+        const missing = countEmptyRead(noOrder);
+        if (status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED || missing) {
           removeStoredOrder(state.orderId);
           dispatch({ type: "RESUMABLE_CLEARED" });
         }
@@ -681,12 +696,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       if (status === OrderStatus.PLACED && state.phase === "placed") {
         const placedTs = BigInt(o.placedTimestamp ?? 0n);
         if (placedTs === 0n) {
-          emptyOrderReads.current += 1;
-          if (emptyOrderReads.current >= ORDER_MISSING_AFTER_READS) {
+          if (countEmptyRead(true)) {
             dispatch({ type: "ORDER_MISSING", missing: true });
           }
         } else {
-          emptyOrderReads.current = 0;
+          countEmptyRead(false);
           dispatch({ type: "ORDER_MISSING", missing: false });
           if (placedDeadlineSyncedFor.current !== state.orderId) {
             const orderId = state.orderId;
@@ -1263,18 +1277,17 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Leaving the can't-find-this-order screen: drop the dead id from the
   // resume store (only now, so an order that turns up late is still
   // resumable while the screen is open), and return to the form.
-  // The host heard onOrderPlaced for it, so it also hears that it's over.
+  // The host heard onOrderPlaced for it, so it also hears that it's over,
+  // and the widget stops tracking it (back to the form) either way out.
   const dropMissingOrder = useCallback(() => {
     const { orderMissing, orderId } = stateRef.current;
     if (!orderMissing || !orderId) return;
     removeStoredOrder(orderId);
     tellHostEnd("cancel", orderId);
+    dispatch({ type: "RESET_MISSING" });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKeyStr, opts]);
-  const startNewPayment = useCallback(() => {
-    dropMissingOrder();
-    dispatch({ type: "RESET_MISSING" });
-  }, [dropMissingOrder]);
+  const startNewPayment = dropMissingOrder;
 
   const cancelOrder = useCallback(async () => {
     if (!state.orderId) return;

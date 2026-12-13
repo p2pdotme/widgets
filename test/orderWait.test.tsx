@@ -27,6 +27,7 @@ import { setActiveOrder, getActiveOrder } from "../src/core/active-orders-store"
 import {
   useOrderMachine,
   ORDER_MISSING_AFTER_READS,
+  ORDER_MISSING_AFTER_MS,
   STATUS_UNREACHABLE_AFTER_FAILURES,
 } from "../src/core/order-machine";
 
@@ -51,6 +52,8 @@ type Chain = {
 };
 let chain: Chain;
 const CHAIN_NOW = 1_797_000_000n;
+// 3s polls it takes to call an order missing (10 reads over 3 minutes).
+const MISSING_POLLS = Math.max(ORDER_MISSING_AFTER_READS, Math.ceil(ORDER_MISSING_AFTER_MS / 3000));
 
 function wire() {
   readContract.mockImplementation(async ({ functionName }: { functionName: string }) => {
@@ -143,7 +146,10 @@ describe("order poll: waits get an end", () => {
   it("an id the Diamond has no order for is reported missing after a few reads, not on the first", async () => {
     chain = { status: 0, placedTimestamp: 0n };
     const { result } = track();
-    await polls(ORDER_MISSING_AFTER_READS - 2);
+    // Ten empty reads in 30s is a lagging node, not a missing order.
+    await polls(ORDER_MISSING_AFTER_READS);
+    expect(result.current.state.orderMissing).toBe(false);
+    await polls(MISSING_POLLS - ORDER_MISSING_AFTER_READS - 2);
     expect(result.current.state.orderMissing).toBe(false);
     await polls(2);
     expect(result.current.state.orderMissing).toBe(true);
@@ -266,7 +272,7 @@ describe("order poll: waits get an end", () => {
       await vi.advanceTimersByTimeAsync(10);
     });
     expect(result.current.state.orderId).toBe("999999999");
-    for (let i = 0; i < ORDER_MISSING_AFTER_READS; i++) {
+    for (let i = 0; i <= Math.ceil(ORDER_MISSING_AFTER_MS / 8000); i++) {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(8000);
       });
@@ -286,7 +292,7 @@ describe("order poll: waits get an end", () => {
         usdcAmount: 50_000_000n,
       }),
     );
-    await polls(ORDER_MISSING_AFTER_READS);
+    await polls(MISSING_POLLS);
     expect(result.current.state.orderMissing).toBe(true);
     act(() => result.current.startNewPayment());
     expect(getActiveOrder(key)?.orderId).toBe("111");
@@ -336,7 +342,7 @@ describe("order poll: waits get an end", () => {
     const { result } = renderHook(() =>
       useOrderMachine({ orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, onCancel }),
     );
-    await polls(ORDER_MISSING_AFTER_READS);
+    await polls(MISSING_POLLS);
     expect(result.current.state.orderMissing).toBe(true);
     act(() => result.current.startNewPayment());
     expect(onCancel).toHaveBeenCalledWith("923999");
