@@ -93,6 +93,11 @@ describe("paid deadline + cancel reason (pure)", () => {
     expect(reducer(paidB, { type: "PAID", deadlineMs: 1, orderId: "A" })).toBe(paidB);
   });
 
+  it("a late form-phase read can't clear a resumed order mid-flow", () => {
+    const placed = { ...INITIAL, phase: "placed" as const, orderId: "42" };
+    expect(reducer(placed, { type: "RESUMABLE_CLEARED" })).toBe(placed);
+  });
+
   it("a late ACCEPTED never pulls a cancelled order back to the payment details", () => {
     const placed = { ...INITIAL, phase: "placed" as const, orderId: "42" };
     const cancelled = reducer(placed, { type: "CANCELLED", reason: "user" });

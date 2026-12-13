@@ -109,9 +109,9 @@ function wire() {
   });
 }
 
-function track(orderId = "923999") {
+function track(orderId = "923999", extra: Partial<Parameters<typeof useOrderMachine>[0]> = {}) {
   return renderHook(() =>
-    useOrderMachine({ orderId, signer: signer as never, chainId: 8453, diamondAddress: DIAMOND }),
+    useOrderMachine({ orderId, signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, ...extra }),
   );
 }
 
@@ -351,7 +351,7 @@ describe("order poll: waits get an end", () => {
 
   it("a read of the old order still in flight when the user leaves the missing screen doesn't land on the form", async () => {
     chain = { status: 0, placedTimestamp: 0n };
-    const { result } = track();
+    const { result } = track("923999", { placeOrder: vi.fn() });
     await polls(MISSING_POLLS);
     expect(result.current.state.orderMissing).toBe(true);
     // The order shows up as ACCEPTED, but that answer is slow (12s).
@@ -371,7 +371,7 @@ describe("order poll: waits get an end", () => {
     chain = { status: 0, placedTimestamp: 0n };
     const onCancel = vi.fn();
     const { result } = renderHook(() =>
-      useOrderMachine({ orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, onCancel }),
+      useOrderMachine({ orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, onCancel, placeOrder: vi.fn() }),
     );
     await polls(MISSING_POLLS);
     expect(result.current.state.orderMissing).toBe(true);
@@ -379,5 +379,18 @@ describe("order poll: waits get an end", () => {
     expect(onCancel).not.toHaveBeenCalled();
     expect(result.current.state.phase).toBe("checkout");
     expect(result.current.state.orderId).toBeNull();
+  });
+
+  it("a tracking-only widget (no placeOrder) keeps watching the id after Close, and follows it if it turns up", async () => {
+    chain = { status: 0, placedTimestamp: 0n };
+    const { result } = track();
+    await polls(MISSING_POLLS);
+    act(() => result.current.dropMissingOrder());
+    expect(result.current.state.orderId).toBe("923999");
+    chain = { status: 1, placedTimestamp: CHAIN_NOW - 200n, acceptedTimestamp: CHAIN_NOW - 10n };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(result.current.state.phase).toBe("accepted");
   });
 });

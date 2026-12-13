@@ -391,7 +391,9 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PRICE_CONFIG_FAILED": return { ...state, priceConfigFailed: true };
     case "PRICE_CONFIG_RESET": return state.priceConfigFailed ? { ...state, priceConfigFailed: false } : state;
     case "RESUMABLE_FOUND": return { ...state, orderId: action.orderId, txHash: action.txHash };
-    case "RESUMABLE_CLEARED": return { ...state, orderId: null, txHash: null };
+    // Only the form holds a resumable id; a late read must not clear a
+    // resumed order mid-flow.
+    case "RESUMABLE_CLEARED": return state.phase === "checkout" ? { ...state, orderId: null, txHash: null } : state;
     case "CREDIT_LOADED": return {
       ...state, credit: action.credit, pendingOrders: action.pending,
     };
@@ -556,6 +558,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // STATUS_UNREACHABLE_AFTER_FAILURES).
   const emptyOrderReads = useRef(0);
   const firstEmptyReadAt = useRef(0);
+  // The order's raw currency bytes from the last status read (markPaid
+  // needs them for the paid window; the decoded symbol may be a fallback).
+  const currencyHexOf = useRef<{ orderId: string; hex: `0x${string}` } | null>(null);
   // Counts one status read; true once the order has read as absent for long
   // enough to call it missing.
   const countEmptyRead = (empty: boolean): boolean => {
@@ -660,6 +665,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const o = rawOrder as any;
       const d = details as any;
       const status = Number(o.status) as OrderStatus;
+      currencyHexOf.current = { orderId: readFor, hex: o.currency as `0x${string}` };
       failedStatusReads.current = 0;
       dispatch({ type: "STATUS_REACHABLE", reachable: true });
 
@@ -673,6 +679,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // protocol has already expired gets silently dropped here so the
       // user doesn't try to resume a dead order.
       if (state.phase === "checkout") {
+        // The user pressed Pay (resumed this order) while the read was out.
+        if (stateRef.current.phase !== "checkout") return;
         const noOrder = status === OrderStatus.PLACED && BigInt(o.placedTimestamp ?? 0n) === 0n;
         const missing = countEmptyRead(noOrder);
         if (status === OrderStatus.CANCELLED || status === OrderStatus.COMPLETED || missing) {
@@ -1262,11 +1270,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // The seller's deadline at once: the order's paid time is this tx's
       // block time. If that read fails, the paid-phase poll adds it.
       const orderId = state.orderId;
-      const currency = state.currency;
-      if (currency) {
+      const known = currencyHexOf.current;
+      if (known && known.orderId === orderId) {
         try {
           const blk = await publicClient.getBlock({ blockNumber: receipt.blockNumber });
-          await enterPaid(orderId, stringToHex(currency, { size: 32 }), blk.timestamp);
+          await enterPaid(orderId, known.hex, blk.timestamp);
         } catch {
           // The poll will retry.
         }
@@ -1283,20 +1291,23 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       });
       dispatch({ type: "INLINE_ERROR", message: p2p.userMessage });
     }
-  }, [state.orderId, state.currency, opts, enterPaid, publicClient]);
+  }, [state.orderId, opts, enterPaid, publicClient]);
 
   // Leaving the can't-find-this-order screen: drop the dead id from the
   // resume store (only now, so an order that turns up late is still
   // resumable while the screen is open), and return to the form.
-  // The widget stops tracking it (back to the form) either way out. The host
-  // gets no onCancel: nothing was cancelled on chain (see onCancel's doc).
+  // Leaving it: drop the id from the resume store and go back to the form.
+  // The host gets no onCancel: nothing was cancelled on chain (see onCancel's
+  // doc). A tracking-only widget (no placeOrder) has no form to go back to,
+  // so it keeps watching the id; if the order turns up, the real callbacks
+  // follow.
   const dropMissingOrder = useCallback(() => {
     const { orderMissing, orderId } = stateRef.current;
     if (!orderMissing || !orderId) return;
     removeStoredOrder(orderId);
-    dispatch({ type: "RESET_MISSING" });
+    if (opts.placeOrder) dispatch({ type: "RESET_MISSING" });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKeyStr]);
+  }, [storeKeyStr, opts.placeOrder]);
   const startNewPayment = dropMissingOrder;
 
   const cancelOrder = useCallback(async () => {
