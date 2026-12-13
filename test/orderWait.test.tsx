@@ -336,7 +336,7 @@ describe("order poll: waits get an end", () => {
     expect(left).toBeLessThanOrEqual(300_000);
   });
 
-  it("'Start a new payment' leaves the missing-order screen for the form, and the host hears the order is over", async () => {
+  it("'Start a new payment' leaves the missing-order screen for the form, with no onCancel (nothing was cancelled)", async () => {
     chain = { status: 0, placedTimestamp: 0n };
     const onCancel = vi.fn();
     const { result } = renderHook(() =>
@@ -345,7 +345,7 @@ describe("order poll: waits get an end", () => {
     await polls(MISSING_POLLS);
     expect(result.current.state.orderMissing).toBe(true);
     act(() => result.current.startNewPayment());
-    expect(onCancel).toHaveBeenCalledWith("923999");
+    expect(onCancel).not.toHaveBeenCalled();
     expect(result.current.state.phase).toBe("checkout");
     expect(result.current.state.orderId).toBeNull();
   });

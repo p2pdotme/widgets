@@ -343,7 +343,10 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "ORDER_MISSING":
       return state.phase === "placed" && state.orderMissing !== action.missing ? { ...state, orderMissing: action.missing } : state;
     case "STATUS_REACHABLE": return state.statusUnreachable === !action.reachable ? state : { ...state, statusUnreachable: !action.reachable };
-    case "ACCEPTED": return {
+    // A poll that read ACCEPTED before a cancel or completion landed must not
+    // pull the finished order back to the payment details.
+    case "ACCEPTED": if (state.phase === "cancelled" || state.phase === "completed") return state;
+      return {
       ...state, phase: "accepted", orderMissing: false,
       fiatAmount: action.fiatAmount, usdcAmount: action.usdcAmount, currency: action.currency,
       fee: action.fee, actualUsdcAmount: action.actualUsdcAmount,
@@ -1277,22 +1280,21 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Leaving the can't-find-this-order screen: drop the dead id from the
   // resume store (only now, so an order that turns up late is still
   // resumable while the screen is open), and return to the form.
-  // The host heard onOrderPlaced for it, so it also hears that it's over,
-  // and the widget stops tracking it (back to the form) either way out.
+  // The widget stops tracking it (back to the form) either way out. The host
+  // gets no onCancel: nothing was cancelled on chain (see onCancel's doc).
   const dropMissingOrder = useCallback(() => {
     const { orderMissing, orderId } = stateRef.current;
     if (!orderMissing || !orderId) return;
     removeStoredOrder(orderId);
-    tellHostEnd("cancel", orderId);
     dispatch({ type: "RESET_MISSING" });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKeyStr, opts]);
+  }, [storeKeyStr]);
   const startNewPayment = dropMissingOrder;
 
   const cancelOrder = useCallback(async () => {
     if (!state.orderId) return;
     if (opts.demo) {
-      dispatch({ type: "CANCELLED", reason: state.phase === "accepted" ? "after-accept" : "user" });
+      dispatch({ type: "CANCELLED", reason: stateRef.current.phase === "accepted" ? "after-accept" : "user" });
       opts.onCancel?.(state.orderId);
       return;
     }
