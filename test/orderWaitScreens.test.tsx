@@ -85,6 +85,14 @@ describe("paid deadline + cancel reason (pure)", () => {
     expect(reducer(accepted, { type: "CANCELLED", reason: "user" }).cancelReason).toBe("after-accept");
   });
 
+  it("a deadline read for one order never lands on another", () => {
+    const placedB = { ...INITIAL, phase: "placed" as const, orderId: "B" };
+    expect(reducer(placedB, { type: "PLACED_DEADLINE", deadlineMs: 1, orderId: "A" })).toBe(placedB);
+    expect(reducer(placedB, { type: "PLACED_DEADLINE", deadlineMs: 1, orderId: "B" }).placedDeadlineMs).toBe(1);
+    const paidB = { ...placedB, phase: "paid" as const };
+    expect(reducer(paidB, { type: "PAID", deadlineMs: 1, orderId: "A" })).toBe(paidB);
+  });
+
   it("a repeat CANCELLED only strengthens the reason, never weakens it", () => {
     const paid = reducer(accepted, { type: "PAID" });
     const first = reducer(paid, { type: "CANCELLED" });

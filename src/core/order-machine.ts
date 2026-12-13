@@ -212,9 +212,9 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
 }
 
 // What the Diamond answers for a selector no facet has: prod reverts with
-// Error("Diamond: Function does not exist"); newer diamonds use
-// FunctionNotFound(bytes4).
-const FUNCTION_NOT_FOUND_SELECTOR = "0x5416eb98";
+// Error("Diamond: Function does not exist"); contracts-v4 also defines a
+// no-argument FunctionNotFound().
+const FUNCTION_NOT_FOUND_SELECTOR = "0x403e7fa6";
 export function isMissingFunctionRevert(err: unknown): boolean {
   if (!(err instanceof BaseError)) return false;
   const reverted = err.walk((e) => e instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
@@ -266,9 +266,10 @@ type OrderAction =
   | { type: "DECRYPTED_UPI"; upi: string }
   | { type: "DECRYPT_FAILED" }
   // `deadlineMs`: the seller's confirm deadline (local clock) once read.
-  | { type: "PAID"; deadlineMs?: number }
+  // `orderId` on a deadline: a slow read for one order must not land on the next.
+  | { type: "PAID"; deadlineMs?: number; orderId?: string }
   // The matching wait's end (local clock), once read. Placed phase only.
-  | { type: "PLACED_DEADLINE"; deadlineMs: number }
+  | { type: "PLACED_DEADLINE"; deadlineMs: number; orderId: string }
   | { type: "ORDER_MISSING"; missing: boolean }
   | { type: "RESET_MISSING" }
   | { type: "STATUS_REACHABLE"; reachable: boolean }
@@ -327,14 +328,15 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PLACING": return { ...state, phase: "placing", error: null };
     case "PLACED": return {
       ...state, phase: "placed", orderId: action.orderId, txHash: action.txHash,
-      placedDeadlineMs: null, orderMissing: false, statusUnreachable: false,
+      placedDeadlineMs: null, paidDeadlineMs: null, cancelReason: null, orderMissing: false, statusUnreachable: false,
     };
     // "Start a new payment" from the can't-find-this-order screen.
     case "RESET_MISSING":
       return state.orderMissing
-        ? { ...state, phase: "checkout", orderId: null, txHash: null, orderMissing: false, placedDeadlineMs: null, error: null }
+        ? { ...state, phase: "checkout", orderId: null, txHash: null, orderMissing: false, placedDeadlineMs: null, paidDeadlineMs: null, cancelReason: null, error: null }
         : state;
-    case "PLACED_DEADLINE": return state.phase === "placed" ? { ...state, placedDeadlineMs: action.deadlineMs } : state;
+    case "PLACED_DEADLINE":
+      return state.phase === "placed" && state.orderId === action.orderId ? { ...state, placedDeadlineMs: action.deadlineMs } : state;
     case "ORDER_MISSING":
       return state.phase === "placed" && state.orderMissing !== action.missing ? { ...state, orderMissing: action.missing } : state;
     case "STATUS_REACHABLE": return state.statusUnreachable === !action.reachable ? state : { ...state, statusUnreachable: !action.reachable };
@@ -352,6 +354,7 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     // CANCELLED overtook; it must not pull a finished order back to "paid".
     case "PAID":
       if (state.phase === "completed" || state.phase === "cancelled") return state;
+      if (action.orderId !== undefined && action.orderId !== state.orderId) return state;
       return {
         ...state, phase: "paid", error: null, orderMissing: false,
         paidDeadlineMs: action.deadlineMs ?? state.paidDeadlineMs,
@@ -613,7 +616,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     const deadlineMs = await readPaidDeadlineMs(currencyHex, paidTs);
     if (deadlineMs === undefined) return;
     paidDeadlineSyncedFor.current = orderId;
-    dispatch({ type: "PAID", deadlineMs });
+    dispatch({ type: "PAID", deadlineMs, orderId });
   }, [readPaidDeadlineMs]);
 
   const fetchOrderStatus = useCallback(async () => {
@@ -690,7 +693,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
             const deadlineMs = await readWaitDeadlineMs(o.currency as `0x${string}`, placedTs, "placed");
             if (deadlineMs !== undefined) {
               placedDeadlineSyncedFor.current = orderId;
-              dispatch({ type: "PLACED_DEADLINE", deadlineMs });
+              dispatch({ type: "PLACED_DEADLINE", deadlineMs, orderId });
             }
           }
         }
@@ -1230,9 +1233,19 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const { hash } = await opts.signer.sendTransaction({ to: opts.diamondAddress, data, gasLimit: 300000 });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== "success") throw new Error("The payment confirmation failed on chain");
-      // The seller's deadline is added by the paid-phase poll, from the
-      // on-chain paid time.
       dispatch({ type: "PAID" });
+      // The seller's deadline at once: the order's paid time is this tx's
+      // block time. If that read fails, the paid-phase poll adds it.
+      const orderId = state.orderId;
+      const currency = state.currency;
+      if (currency) {
+        try {
+          const blk = await publicClient.getBlock({ blockNumber: receipt.blockNumber });
+          await enterPaid(orderId, stringToHex(currency, { size: 32 }), blk.timestamp);
+        } catch {
+          // The poll will retry.
+        }
+      }
     } catch (err: unknown) {
       // Keep the user on the accepted screen so they can retry. Dumping to a
       // dedicated error phase would erase the payment-details + order context.
@@ -1245,15 +1258,19 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       });
       dispatch({ type: "INLINE_ERROR", message: p2p.userMessage });
     }
-  }, [state.orderId, opts]);
+  }, [state.orderId, state.currency, opts, enterPaid, publicClient]);
 
   // Leaving the can't-find-this-order screen: drop the dead id from the
   // resume store (only now, so an order that turns up late is still
   // resumable while the screen is open), and return to the form.
+  // The host heard onOrderPlaced for it, so it also hears that it's over.
   const dropMissingOrder = useCallback(() => {
-    if (stateRef.current.orderMissing) removeStoredOrder(stateRef.current.orderId);
+    const { orderMissing, orderId } = stateRef.current;
+    if (!orderMissing || !orderId) return;
+    removeStoredOrder(orderId);
+    tellHostEnd("cancel", orderId);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKeyStr]);
+  }, [storeKeyStr, opts]);
   const startNewPayment = useCallback(() => {
     dropMissingOrder();
     dispatch({ type: "RESET_MISSING" });

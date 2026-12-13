@@ -12,12 +12,13 @@ import { renderHook, act } from "@testing-library/react";
 
 const readContract = vi.fn();
 const getBlock = vi.fn();
+const waitForTransactionReceipt = vi.fn();
 
 vi.mock("viem", async () => {
   const actual = await vi.importActual<typeof import("viem")>("viem");
   return {
     ...actual,
-    createPublicClient: vi.fn(() => ({ readContract, getBlock })),
+    createPublicClient: vi.fn(() => ({ readContract, getBlock, waitForTransactionReceipt })),
   };
 });
 
@@ -312,12 +313,33 @@ describe("order poll: waits get an end", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("'Start a new payment' leaves the missing-order screen for the form", async () => {
-    chain = { status: 0, placedTimestamp: 0n };
+  it("'I've paid' shows the seller's countdown at once, from the paid tx's block", async () => {
+    chain = { status: 1, placedTimestamp: CHAIN_NOW - 200n, acceptedTimestamp: CHAIN_NOW - 60n };
     const { result } = track();
+    await polls(0);
+    expect(result.current.state.phase).toBe("accepted");
+    signer.sendTransaction.mockResolvedValueOnce({ hash: "0xpaid" });
+    waitForTransactionReceipt.mockResolvedValueOnce({ status: "success", blockNumber: 123n });
+    await act(async () => {
+      await result.current.markPaid();
+    });
+    expect(result.current.state.phase).toBe("paid");
+    // Paid at the receipt block (CHAIN_NOW), 300s window, chain head CHAIN_NOW.
+    const left = result.current.state.paidDeadlineMs! - Date.now();
+    expect(left).toBeGreaterThan(299_000);
+    expect(left).toBeLessThanOrEqual(300_000);
+  });
+
+  it("'Start a new payment' leaves the missing-order screen for the form, and the host hears the order is over", async () => {
+    chain = { status: 0, placedTimestamp: 0n };
+    const onCancel = vi.fn();
+    const { result } = renderHook(() =>
+      useOrderMachine({ orderId: "923999", signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, onCancel }),
+    );
     await polls(ORDER_MISSING_AFTER_READS);
     expect(result.current.state.orderMissing).toBe(true);
     act(() => result.current.startNewPayment());
+    expect(onCancel).toHaveBeenCalledWith("923999");
     expect(result.current.state.phase).toBe("checkout");
     expect(result.current.state.orderId).toBeNull();
   });
