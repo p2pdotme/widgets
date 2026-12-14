@@ -563,7 +563,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // Expiry config by currency (static, read once per currency). A Diamond
   // without the getter (the call reverts) gets the contract defaults; a
   // transport error is retried on the next poll instead.
-  const expiryByCurrency = useRef(new Map<string, { placedExpiry: number; paidExpiry: number }>());
+  const expiryByCurrency = useRef(new Map<string, { placedExpiry: number; paidExpiry: number } | null>());
   // Consecutive empty / failed status reads (see ORDER_MISSING_AFTER_READS,
   // STATUS_UNREACHABLE_AFTER_FAILURES).
   const emptyOrderReads = useRef(0);
@@ -595,7 +595,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // known yet or a read fails (the poll retries).
   const readWaitDeadlineMs = useCallback(async (
     currencyHex: `0x${string}`, startTs: bigint, which: "placed" | "paid",
-  ): Promise<number | undefined> => {
+  ): Promise<number | null | undefined> => {
+    // undefined: couldn't read now, ask again on a later poll.
+    // null: this Diamond's window can't be known; show no countdown and stop
+    // asking (a wrong countdown would announce a cancel that isn't coming).
     if (startTs <= 0n) return undefined;
     const readConfig = async () => {
       const cacheKey = `${opts.chainId}:${opts.diamondAddress.toLowerCase()}:${currencyHex}`;
@@ -623,14 +626,15 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           const fails = (expiryFailures.current.get(cacheKey) ?? 0) + 1;
           expiryFailures.current.set(cacheKey, fails);
           if (fails < EXPIRY_CONFIG_TRIES) throw err;
-          // Defaults for this read only (each order reads its deadline once);
-          // not cached, so the next order asks again for the real config.
+          // Unknown for this order (each order reads its deadline once); not
+          // cached, so a later read can still get the real config.
           expiryFailures.current.delete(cacheKey);
-          return { placedExpiry: 0, paidExpiry: 0 };
+          return null;
         }
-        const defaults = { placedExpiry: 0, paidExpiry: 0 };
-        expiryByCurrency.current.set(cacheKey, defaults);
-        return defaults;
+        // No per-currency getter: an older Diamond, whose expiry is a single
+        // global setting this widget can't read. No countdown there.
+        expiryByCurrency.current.set(cacheKey, null);
+        return null;
       }
     };
     try {
@@ -641,6 +645,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         readConfig(),
         publicClient.getBlock({ blockTag: "latest" }),
       ]);
+      if (cfg === null) return null;
       const windowS = which === "paid" ? paidWindowSeconds(cfg) : placedWindowSeconds(cfg);
       return paidDeadlineLocalMs(startTs, windowS, block.timestamp, localStart);
     } catch {
@@ -668,6 +673,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (paidTs <= 0n) return;
     const deadlineMs = await readPaidDeadlineMs(currencyHex, paidTs);
     if (deadlineMs === undefined) return;
+    if (deadlineMs === null) {
+      paidDeadlineSyncedFor.current = orderId;
+      return;
+    }
     paidDeadlineSyncedFor.current = orderId;
     dispatch({ type: "PAID", deadlineMs, orderId });
   }, [readPaidDeadlineMs]);
@@ -763,7 +772,8 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           if (placedDeadlineSyncedFor.current !== state.orderId) {
             const orderId = state.orderId;
             const deadlineMs = await readWaitDeadlineMs(o.currency as `0x${string}`, placedTs, "placed");
-            if (deadlineMs !== undefined) {
+            if (deadlineMs === null) placedDeadlineSyncedFor.current = orderId;
+            else if (deadlineMs !== undefined) {
               placedDeadlineSyncedFor.current = orderId;
               dispatch({ type: "PLACED_DEADLINE", deadlineMs, orderId });
             }
@@ -817,9 +827,13 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // network.
       if (stale()) return;
       if (readsDone || !(err instanceof BaseError)) return;
-      // A revert or an empty answer is the contract or its address, not the
-      // network: retrying fixes nothing, so it isn't "can't reach".
-      if (err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null) return;
+      // A revert or an empty answer is the contract or its address (e.g. the
+      // wrong Diamond), not the network: it counts toward "can't find this
+      // order", like an empty order read, not toward "can't reach".
+      if (err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null) {
+        if (state.phase === "placed" && countEmptyRead(true)) dispatch({ type: "ORDER_MISSING", missing: true });
+        return;
+      }
       if (state.phase !== "placed" && state.phase !== "accepted" && state.phase !== "paid") return;
       failedStatusReads.current += 1;
       if (failedStatusReads.current >= STATUS_UNREACHABLE_AFTER_FAILURES) {

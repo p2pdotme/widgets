@@ -112,6 +112,8 @@ function wire() {
   });
 }
 
+const expiryReads = () => readContract.mock.calls.filter(([a]) => (a as { functionName: string }).functionName === "getOrderExpiry").length;
+
 function track(orderId = "923999", extra: Partial<Parameters<typeof useOrderMachine>[0]> = {}) {
   return renderHook(() =>
     useOrderMachine({ orderId, signer: signer as never, chainId: 8453, diamondAddress: DIAMOND, ...extra }),
@@ -239,11 +241,14 @@ describe("order poll: waits get an end", () => {
     expect(left).toBeLessThanOrEqual(120_000);
   });
 
-  it("a Diamond without the config getter gets the contract defaults", async () => {
+  it("a Diamond without the config getter shows no countdown, and stops asking", async () => {
+    // An older Diamond uses one global expiry this widget can't read, so the
+    // contract's per-currency defaults would be a wrong promise.
     chain = { status: 0, placedTimestamp: CHAIN_NOW, expiryError: "revert" };
     const { result } = track();
-    await polls(0);
-    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+    await polls(3);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
+    expect(expiryReads()).toBe(1);
   });
 
   it("a revert other than 'no such function' is retried, not taken as 'no getter'", async () => {
@@ -270,17 +275,31 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.paidDeadlineMs! - Date.now()).toBeGreaterThan(260_000);
   });
 
-  it("a config getter that keeps answering '0x' falls back to the defaults after a few tries, so the countdown still shows", async () => {
+  it("a config getter that keeps answering '0x' is given up on after a few tries: no countdown, no more reads", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW, expiryError: "empty" };
     const { result } = track();
     await polls(EXPIRY_CONFIG_TRIES - 1);
-    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+    expect(expiryReads()).toBe(EXPIRY_CONFIG_TRIES);
+    await polls(3);
+    expect(expiryReads()).toBe(EXPIRY_CONFIG_TRIES);
+    expect(result.current.state.placedDeadlineMs).toBeNull();
   });
 
   it("a host id that isn't a number is 'can't find this order' at once, not a network problem", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW };
     const { result } = track("ord_abc");
     await polls(STATUS_UNREACHABLE_AFTER_FAILURES + 2);
+    expect(result.current.state.statusUnreachable).toBe(false);
+    expect(result.current.state.orderMissing).toBe(true);
+  });
+
+  it("order reads that fail at the contract (wrong Diamond) end on 'can't find this order', not a network notice", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW };
+    readContract.mockImplementation(async ({ functionName }: { functionName: string }) => {
+      throw new ContractFunctionZeroDataError({ functionName });
+    });
+    const { result } = track();
+    await polls(MISSING_POLLS);
     expect(result.current.state.statusUnreachable).toBe(false);
     expect(result.current.state.orderMissing).toBe(true);
   });
@@ -293,12 +312,12 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.placedDeadlineMs).not.toBeNull();
   });
 
-  it("flaky config answers never pin the defaults: a later read still gets the real window", async () => {
+  it("flaky config answers are never cached: a later read still gets the real window", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW - 200n, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
     const { result } = track();
     await polls(EXPIRY_CONFIG_TRIES - 1);
-    // The matching wait falls back to the default window (180s from placement)...
-    expect(result.current.state.placedDeadlineMs).not.toBeNull();
+    // The matching wait gives up on a countdown...
+    expect(result.current.state.placedDeadlineMs).toBeNull();
     // ...but nothing is cached: the paid wait, once the node answers, uses
     // the configured 300s (270s left), not the 600s default.
     chain = { ...chain, expiryError: undefined, status: 2, acceptedTimestamp: CHAIN_NOW - 100n, paidTimestamp: CHAIN_NOW - 30n };

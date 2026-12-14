@@ -238,10 +238,12 @@ export function Checkout(props: CheckoutProps) {
     confirmRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
   }, [returnedFromPayment]);
 
-  const copy = (text: string, label: string) => {
+  // `marksPaymentStep`: copying payment details counts as starting the
+  // payment; copying an order number for support doesn't.
+  const copy = (text: string, label: string, marksPaymentStep = true) => {
     navigator.clipboard.writeText(text);
     setCopied(label);
-    setPaymentIntent(true);
+    if (marksPaymentStep) setPaymentIntent(true);
     setTimeout(() => setCopied(null), 1400);
   };
 
@@ -799,7 +801,7 @@ export function Checkout(props: CheckoutProps) {
                     variant="danger"
                   />
                   <div style={{ margin: "0 0 8px" }}>
-                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
                   </div>
                   {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
                   {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={closeWidget}>Close</button>}
@@ -1170,7 +1172,7 @@ export function Checkout(props: CheckoutProps) {
                         <p style={{ ...S.muted, margin: "6px 0 8px", lineHeight: 1.45 }}>
                           This order can no longer be confirmed on-chain. Contact support with the order number below and it'll be resolved.
                         </p>
-                        <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                        <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
                       </div>
                     )}
 
@@ -1284,7 +1286,7 @@ export function Checkout(props: CheckoutProps) {
                     variant="warning"
                   />
                   <p style={{ ...S.muted, margin: "0 0 8px" }}>If you sent the money, contact support with this order number.</p>
-                  <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                  <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
                 </div>
               )}
 
@@ -1325,7 +1327,7 @@ export function Checkout(props: CheckoutProps) {
                     <CenterStatus icon={<XIcon />} title="Order cancelled" subtitle="You were not charged." variant="danger" />
                   )}
                   {cancelledAfterPayDetails && (
-                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
                   )}
                   {onClose && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={onClose}>Done</button>}
                 </div>
