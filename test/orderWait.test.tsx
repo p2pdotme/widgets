@@ -22,13 +22,14 @@ vi.mock("viem", async () => {
   };
 });
 
-import { stringToHex, ContractFunctionRevertedError, ContractFunctionZeroDataError } from "viem";
+import { stringToHex, ContractFunctionRevertedError, ContractFunctionZeroDataError, HttpRequestError } from "viem";
 import { setActiveOrder, getActiveOrder } from "../src/core/active-orders-store";
 import {
   useOrderMachine,
   ORDER_MISSING_AFTER_READS,
   ORDER_MISSING_AFTER_MS,
   STATUS_UNREACHABLE_AFTER_FAILURES,
+  EXPIRY_CONFIG_TRIES,
 } from "../src/core/order-machine";
 
 const DIAMOND = "0x4cad6eC90e65baBec9335cAd728DDC610c316368" as const;
@@ -71,7 +72,7 @@ function wire() {
     }
   });
   const answer = (functionName: string) => {
-    if (chain.fail) throw new Error("request limit reached");
+    if (chain.fail) throw new HttpRequestError({ url: "https://rpc.test", details: "request limit reached" });
     switch (functionName) {
       case "getOrdersById":
         return {
@@ -106,7 +107,7 @@ function wire() {
     }
   };
   getBlock.mockImplementation(async () => {
-    if (chain.fail) throw new Error("request limit reached");
+    if (chain.fail) throw new HttpRequestError({ url: "https://rpc.test", details: "request limit reached" });
     return { timestamp: CHAIN_NOW };
   });
 }
@@ -248,7 +249,8 @@ describe("order poll: waits get an end", () => {
   it("a revert other than 'no such function' is retried, not taken as 'no getter'", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "otherRevert" };
     const { result } = track();
-    await polls(2);
+    // One read short of the cap.
+    await polls(EXPIRY_CONFIG_TRIES - 2);
     expect(result.current.state.placedDeadlineMs).toBeNull();
     chain = { ...chain, expiryError: undefined };
     await polls(1);
@@ -268,10 +270,25 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.paidDeadlineMs! - Date.now()).toBeGreaterThan(260_000);
   });
 
+  it("a config getter that keeps answering '0x' falls back to the defaults after a few tries, so the countdown still shows", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW, expiryError: "empty" };
+    const { result } = track();
+    await polls(EXPIRY_CONFIG_TRIES - 1);
+    expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
+  });
+
+  it("a host id that isn't a number never shows the 'can't reach the network' notice", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW };
+    const { result } = track("ord_abc");
+    await polls(STATUS_UNREACHABLE_AFTER_FAILURES + 2);
+    expect(result.current.state.statusUnreachable).toBe(false);
+  });
+
   it("an empty answer from the config getter is retried, not taken as 'no getter'", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
     const { result } = track();
-    await polls(2);
+    // One read short of the cap.
+    await polls(EXPIRY_CONFIG_TRIES - 2);
     expect(result.current.state.placedDeadlineMs).toBeNull();
     chain = { ...chain, expiryError: undefined };
     await polls(1);

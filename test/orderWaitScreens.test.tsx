@@ -107,6 +107,14 @@ describe("paid deadline + cancel reason (pure)", () => {
     expect(late).toBe(cancelled);
   });
 
+  it("a late ACCEPTED never pulls a paid order back to 'I've paid'", () => {
+    const paid = reducer(accepted, { type: "PAID" });
+    const late = reducer(paid, {
+      type: "ACCEPTED", fiatAmount: 1n, usdcAmount: 1n, currency: "BRL", fee: 0n, actualUsdcAmount: 1n, acceptedTimestamp: 1n,
+    });
+    expect(late).toBe(paid);
+  });
+
   it("a repeat CANCELLED only strengthens the reason, never weakens it", () => {
     const paid = reducer(accepted, { type: "PAID" });
     const first = reducer(paid, { type: "CANCELLED" });

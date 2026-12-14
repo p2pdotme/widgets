@@ -1,5 +1,5 @@
 import { useReducer, useCallback, useEffect, useMemo, useRef } from "react";
-import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex, BaseError, ContractFunctionRevertedError } from "viem";
+import { createPublicClient, http, encodeFunctionData, fromHex, stringToHex, BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError } from "viem";
 import { baseSepolia, base } from "viem/chains";
 import {
   decryptPaymentAddress,
@@ -218,6 +218,9 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
 // Error("Diamond: Function does not exist"); contracts-v4 also defines a
 // no-argument FunctionNotFound().
 const FUNCTION_NOT_FOUND_SELECTOR = "0x403e7fa6";
+/** Unrecognised reverts / empty answers from getOrderExpiry before the
+ *  contract defaults are used instead. */
+export const EXPIRY_CONFIG_TRIES = 3;
 export function isMissingFunctionRevert(err: unknown): boolean {
   if (!(err instanceof BaseError)) return false;
   const reverted = err.walk((e) => e instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
@@ -349,9 +352,9 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "ORDER_MISSING":
       return state.phase === "placed" && state.orderMissing !== action.missing ? { ...state, orderMissing: action.missing } : state;
     case "STATUS_REACHABLE": return state.statusUnreachable === !action.reachable ? state : { ...state, statusUnreachable: !action.reachable };
-    // A poll that read ACCEPTED before a cancel or completion landed must not
-    // pull the finished order back to the payment details.
-    case "ACCEPTED": if (state.phase === "cancelled" || state.phase === "completed") return state;
+    // A poll that read ACCEPTED before "I've paid", a cancel or a completion
+    // landed must not pull the order back to the payment details.
+    case "ACCEPTED": if (state.phase === "paid" || state.phase === "cancelled" || state.phase === "completed") return state;
       return {
       ...state, phase: "accepted", orderMissing: false,
       fiatAmount: action.fiatAmount, usdcAmount: action.usdcAmount, currency: action.currency,
@@ -564,6 +567,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
   // STATUS_UNREACHABLE_AFTER_FAILURES).
   const emptyOrderReads = useRef(0);
   const firstEmptyReadAt = useRef(0);
+  const expiryFailures = useRef(new Map<string, number>());
   // The order's raw currency bytes from the last status read (markPaid
   // needs them for the paid window; the decoded symbol may be a fallback).
   const currencyHexOf = useRef<{ orderId: string; hex: `0x${string}` } | null>(null);
@@ -604,10 +608,20 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         expiryByCurrency.current.set(cacheKey, cfg);
         return cfg;
       } catch (err) {
-        // Only the Diamond's own "no such function" revert means the getter is
+        // The Diamond's own "no such function" revert means the getter is
         // absent. Any other revert, or an empty "0x" answer, can come from a
-        // flaky node, so it is retried like a transport error.
-        if (!isMissingFunctionRevert(err)) throw err;
+        // flaky node, so it is retried, but only a few times: an RPC that
+        // strips revert data would otherwise keep the countdown away for good.
+        // Network errors are retried for as long as they last.
+        if (!isMissingFunctionRevert(err)) {
+          const contractLevel =
+            err instanceof BaseError &&
+            err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null;
+          if (!contractLevel) throw err;
+          const fails = (expiryFailures.current.get(cacheKey) ?? 0) + 1;
+          expiryFailures.current.set(cacheKey, fails);
+          if (fails < EXPIRY_CONFIG_TRIES) throw err;
+        }
         const defaults = { placedExpiry: 0, paidExpiry: 0 };
         expiryByCurrency.current.set(cacheKey, defaults);
         return defaults;
@@ -660,6 +674,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (!state.orderId || state.orderId.startsWith("demo")) return;
     const readFor = state.orderId;
     const stale = () => stateRef.current.orderId !== readFor;
+    let readsDone = false;
     try {
       const [rawOrder, details] = await Promise.all([
         publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getOrdersById", args: [BigInt(state.orderId)] }),
@@ -672,6 +687,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const d = details as any;
       const status = Number(o.status) as OrderStatus;
       currencyHexOf.current = { orderId: readFor, hex: o.currency as `0x${string}` };
+      readsDone = true;
       failedStatusReads.current = 0;
       dispatch({ type: "STATUS_REACHABLE", reachable: true });
 
@@ -776,9 +792,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         dispatch({ type: "COMPLETED" });
         tellHostEnd("complete", state.orderId);
       }
-    } catch {
-      // Keep polling; after a run of failures, say so on screen.
+    } catch (err) {
+      // Keep polling; after a run of failed chain reads, say so on screen.
+      // Anything else (a bad host id, a throwing host callback) isn't the
+      // network.
       if (stale()) return;
+      if (readsDone || !(err instanceof BaseError)) return;
       if (state.phase !== "placed" && state.phase !== "accepted" && state.phase !== "paid") return;
       failedStatusReads.current += 1;
       if (failedStatusReads.current >= STATUS_UNREACHABLE_AFTER_FAILURES) {
@@ -1000,6 +1019,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       const o = rawOrder as any;
       const d = details as any;
       const status = Number(o.status) as OrderStatus;
+      currencyHexOf.current = { orderId, hex: o.currency as `0x${string}` };
       failedStatusReads.current = 0;
       dispatch({ type: "STATUS_REACHABLE", reachable: true });
 
@@ -1304,10 +1324,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     }
   }, [state.orderId, opts, enterPaid, publicClient]);
 
-  // Leaving the can't-find-this-order screen: drop the dead id from the
-  // resume store (only now, so an order that turns up late is still
-  // resumable while the screen is open), and return to the form.
-  // Leaving it: drop the id from the resume store and go back to the form.
+  // Leaving the can't-find-this-order screen: drop the id from the resume
+  // store (only now, so an order that turns up late is still resumable while
+  // the screen is open) and go back to the form.
   // The host gets no onCancel: nothing was cancelled on chain (see onCancel's
   // doc). A tracking-only widget (no placeOrder) has no form to go back to,
   // so it keeps watching the id; if the order turns up, the real callbacks
@@ -1319,6 +1338,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (opts.placeOrder) dispatch({ type: "RESET_MISSING" });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKeyStr, opts.placeOrder]);
+  // Same action; the name reads better at the "Start a new payment" button.
   const startNewPayment = dropMissingOrder;
 
   const cancelOrder = useCallback(async () => {
