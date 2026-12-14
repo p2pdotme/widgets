@@ -277,11 +277,28 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.placedDeadlineMs! - Date.now()).toBeGreaterThan(179_000);
   });
 
-  it("a host id that isn't a number never shows the 'can't reach the network' notice", async () => {
+  it("a host id that isn't a number is 'can't find this order' at once, not a network problem", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW };
     const { result } = track("ord_abc");
     await polls(STATUS_UNREACHABLE_AFTER_FAILURES + 2);
     expect(result.current.state.statusUnreachable).toBe(false);
+    expect(result.current.state.orderMissing).toBe(true);
+  });
+
+  it("flaky config answers never pin the defaults: a later read still gets the real window", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW - 200n, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
+    const { result } = track();
+    await polls(EXPIRY_CONFIG_TRIES - 1);
+    // The matching wait falls back to the default window (180s from placement)...
+    expect(result.current.state.placedDeadlineMs).not.toBeNull();
+    // ...but nothing is cached: the paid wait, once the node answers, uses
+    // the configured 300s (270s left), not the 600s default.
+    chain = { ...chain, expiryError: undefined, status: 2, acceptedTimestamp: CHAIN_NOW - 100n, paidTimestamp: CHAIN_NOW - 30n };
+    await polls(1);
+    expect(result.current.state.phase).toBe("paid");
+    const left = result.current.state.paidDeadlineMs! - Date.now();
+    expect(left).toBeGreaterThan(260_000);
+    expect(left).toBeLessThanOrEqual(270_000);
   });
 
   it("an empty answer from the config getter is retried, not taken as 'no getter'", async () => {

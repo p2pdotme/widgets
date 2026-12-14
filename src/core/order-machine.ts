@@ -220,7 +220,7 @@ export function paidDeadlineLocalMs(paidTs: bigint, windowS: bigint, chainNowS: 
 const FUNCTION_NOT_FOUND_SELECTOR = "0x403e7fa6";
 /** Unrecognised reverts / empty answers from getOrderExpiry before the
  *  contract defaults are used instead. */
-export const EXPIRY_CONFIG_TRIES = 3;
+export const EXPIRY_CONFIG_TRIES = 10;
 export function isMissingFunctionRevert(err: unknown): boolean {
   if (!(err instanceof BaseError)) return false;
   const reverted = err.walk((e) => e instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
@@ -341,6 +341,7 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PLACED": return {
       ...state, phase: "placed", orderId: action.orderId, txHash: action.txHash,
       placedDeadlineMs: null, paidDeadlineMs: null, cancelReason: null, orderMissing: false, statusUnreachable: false,
+      error: null,
     };
     // "Start a new payment" from the can't-find-this-order screen.
     case "RESET_MISSING":
@@ -606,6 +607,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           functionName: "getOrderExpiry", args: [currencyHex, 0],
         })) as { placedExpiry: number; paidExpiry: number };
         expiryByCurrency.current.set(cacheKey, cfg);
+        expiryFailures.current.delete(cacheKey);
         return cfg;
       } catch (err) {
         // The Diamond's own "no such function" revert means the getter is
@@ -621,6 +623,10 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           const fails = (expiryFailures.current.get(cacheKey) ?? 0) + 1;
           expiryFailures.current.set(cacheKey, fails);
           if (fails < EXPIRY_CONFIG_TRIES) throw err;
+          // Defaults for this read only (each order reads its deadline once);
+          // not cached, so the next order asks again for the real config.
+          expiryFailures.current.delete(cacheKey);
+          return { placedExpiry: 0, paidExpiry: 0 };
         }
         const defaults = { placedExpiry: 0, paidExpiry: 0 };
         expiryByCurrency.current.set(cacheKey, defaults);
@@ -675,6 +681,17 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     const readFor = state.orderId;
     const stale = () => stateRef.current.orderId !== readFor;
     let readsDone = false;
+    // An id that can't be an on-chain order (a host's own id) is missing
+    // outright: no read can ever find it.
+    if (!/^\d+$/.test(readFor)) {
+      if (state.phase === "checkout") {
+        removeStoredOrder(readFor);
+        dispatch({ type: "RESUMABLE_CLEARED" });
+      } else if (state.phase === "placed") {
+        dispatch({ type: "ORDER_MISSING", missing: true });
+      }
+      return;
+    }
     try {
       const [rawOrder, details] = await Promise.all([
         publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getOrdersById", args: [BigInt(state.orderId)] }),
