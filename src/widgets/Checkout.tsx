@@ -1227,6 +1227,8 @@ export function Checkout(props: CheckoutProps) {
             {state.errorRetryable
               ? hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={handlePlaceOrder}>Try again</button>
               : hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={dismissError}>Back</button>}
+            {/* No form to go back to: let the host's close end it. */}
+            {!hasPlaceOrder && onClose && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={onClose}>Close</button>}
           </div>
         )}
       </div>

@@ -217,6 +217,45 @@ describe("processB2BBuyOrder fails closed", () => {
     expect(err.userMessage).toMatch(/open in your wallet/i);
   });
 
+  it("asks to close the open prompt when 'already pending' comes without a code", async () => {
+    routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
+    getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
+      if (purpose === "activity-log") throw new Error("Request of type 'personal_sign' already pending");
+      return HEADERS;
+    });
+
+    const err = await expectRefused(run(placeOrderSpy()), "SCREENING_SIGN_FAILED");
+
+    expect(err.retryable).toBe(true);
+    expect(err.userMessage).toMatch(/open in your wallet/i);
+  });
+
+  it("doesn't blame an open prompt for a -32002 that isn't about one", async () => {
+    routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
+    getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
+      if (purpose === "activity-log") {
+        throw Object.assign(new Error("Requested resource not available"), { code: -32002 });
+      }
+      return HEADERS;
+    });
+
+    const err = await expectRefused(run(placeOrderSpy()), "SCREENING_SIGN_FAILED");
+
+    expect(err.userMessage).not.toMatch(/open in your wallet/i);
+  });
+
+  it("doesn't offer a retry when the wallet says 'Method not found' without a code", async () => {
+    routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
+    getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
+      if (purpose === "activity-log") throw new Error("Method not found");
+      return HEADERS;
+    });
+
+    const err = await expectRefused(run(placeOrderSpy()), "SCREENING_SIGN_FAILED");
+
+    expect(err.retryable).toBe(false);
+  });
+
   it("doesn't offer a retry to a wallet without personal_sign (JSON-RPC -32601)", async () => {
     routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
     getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {

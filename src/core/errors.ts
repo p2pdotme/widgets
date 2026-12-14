@@ -904,8 +904,10 @@ export function screeningSignError(
     return new P2PError({
       code: "SCREENING_SIGN_FAILED",
       category: "screening",
+      // "Close", not "approve": the widget no longer waits on that request,
+      // so a late approval is discarded and Try again asks to sign anew.
       userMessage:
-        "You have a signature request open in your wallet. Approve or close it, then try again.",
+        "A signature request is still open in your wallet. Close it, then try again.",
       devMessage: `Screening signature request still open in the wallet: ${cause.message}`,
       retryable: true,
       context: cause.context,
@@ -934,12 +936,13 @@ export const SIGNATURE_PROMPT_TIMEOUT = "SignaturePromptTimeout";
 /**
  * The signature prompt is still open in the wallet: the widget stopped
  * waiting on it, or the wallet refused a new one because one is pending
- * (JSON-RPC -32002, "already pending").
+ * ("already pending", usually with JSON-RPC -32002). The code alone isn't
+ * enough: -32002 is also EIP-1474's generic "resource unavailable".
  */
 function isPromptStillOpen(err: unknown): boolean {
   for (const node of walkCauseChain(err)) {
     const n = node as any;
-    if (n?.name === SIGNATURE_PROMPT_TIMEOUT || n?.code === -32002) return true;
+    if (n?.name === SIGNATURE_PROMPT_TIMEOUT) return true;
     const msg = `${n?.shortMessage ?? ""} ${n?.message ?? ""}`;
     if (/already pending/i.test(msg)) return true;
   }

@@ -39,7 +39,7 @@ class MockIntersectionObserver {
   disconnect() {}
 }
 
-function renderCheckout({ withPlaceOrder = true } = {}) {
+function renderCheckout({ withPlaceOrder = true, onClose }: { withPlaceOrder?: boolean; onClose?: () => void } = {}) {
   return render(
     <Checkout
       demo
@@ -48,6 +48,7 @@ function renderCheckout({ withPlaceOrder = true } = {}) {
       usdcAmount={10n * 1_000_000n}
       signer={{ address: USER, sendTransaction: vi.fn() } as never}
       placeOrder={withPlaceOrder ? async () => ({ orderId: "demo1", txHash: "0xdemo" }) : undefined}
+      onClose={onClose}
     />,
   );
 }
@@ -122,5 +123,14 @@ describe("Checkout error screen", () => {
 
     expect(screen.queryByRole("button", { name: /^Back$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Try again$/ })).not.toBeInTheDocument();
+  });
+
+  it("offers the host's Close instead, when there's no placeOrder", () => {
+    const onClose = vi.fn();
+    override.current = { errorRetryable: false };
+    renderCheckout({ withPlaceOrder: false, onClose });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -142,7 +142,7 @@ answers `approved: true`. Anything else stops the buy before your
 |---|---|---|
 | Backend answered `approved: false` | `SCREENING_REJECTED` | no |
 | User declined a signature request (fingerprint log or screening) | `SCREENING_SIGN_REJECTED` | yes |
-| The wallet failed to sign for another reason, or left the prompt unanswered for 2 minutes (the message then asks the user to approve or close the open request first, as it does for -32002 "already pending") | `SCREENING_SIGN_FAILED` | yes (no, for a wallet that can't sign at all: EIP-1193 4200, JSON-RPC -32601, or an unsupported-method message) |
+| The wallet failed to sign for another reason, or left the prompt unanswered for 2 minutes (the message then asks the user to close the open request first, as it does when the wallet refuses a new one as "already pending") | `SCREENING_SIGN_FAILED` | yes (no, for a wallet that can't sign at all: EIP-1193 4200, JSON-RPC -32601, or an unsupported-method message) |
 | Network error, 30 s timeout, 5xx / 408 / 429 | `SCREENING_API_ERROR` | yes |
 | Any other 4xx (see §5; a 401 `Signature expired` means the device clock is off and says so), a 200 that isn't JSON or has no `approved` decision (wrong `apiUrl`), an approval without `activity_log_id`, or a payload that couldn't be encrypted (bad key, no `crypto.subtle` outside HTTPS) | `SCREENING_CONFIG_ERROR` | no |
 | `signer.signMessage` missing | `SCREENING_SIGNER_MISSING` | no (host setup bug) |
