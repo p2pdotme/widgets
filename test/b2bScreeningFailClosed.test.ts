@@ -9,6 +9,8 @@ const encryptPayload = vi.fn();
 const getFingerprint = vi.fn();
 const getSignedHeaders = vi.fn();
 vi.mock("@p2pdotme/sdk/fraud-engine", () => ({
+  // The Fingerprint Pro device check (#93) is covered in b2bFraudEngine.test.ts.
+  captureDevice: vi.fn(async () => ({ status: "disabled" })),
   encryptPayload: (...args: unknown[]) => encryptPayload(...args),
   getFingerprint: (...args: unknown[]) => getFingerprint(...args),
   getSignedHeaders: (...args: unknown[]) => getSignedHeaders(...args),
@@ -197,6 +199,38 @@ describe("processB2BBuyOrder fails closed", () => {
     expect(err.retryable).toBe(false);
   });
 
+  it("asks the user to close the open prompt when the wallet says one is already pending (-32002)", async () => {
+    routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
+    getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
+      if (purpose === "activity-log") {
+        throw Object.assign(
+          new Error("Request of type 'personal_sign' already pending for origin https://shop.example. Please wait."),
+          { code: -32002 },
+        );
+      }
+      return HEADERS;
+    });
+
+    const err = await expectRefused(run(placeOrderSpy()), "SCREENING_SIGN_FAILED");
+
+    expect(err.retryable).toBe(true);
+    expect(err.userMessage).toMatch(/open in your wallet/i);
+  });
+
+  it("doesn't offer a retry to a wallet without personal_sign (JSON-RPC -32601)", async () => {
+    routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
+    getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
+      if (purpose === "activity-log") {
+        throw Object.assign(new Error("Method not found"), { code: -32601 });
+      }
+      return HEADERS;
+    });
+
+    const err = await expectRefused(run(placeOrderSpy()), "SCREENING_SIGN_FAILED");
+
+    expect(err.retryable).toBe(false);
+  });
+
   it("doesn't offer a retry to a wallet that can't sign at all (EIP-1193 4200)", async () => {
     routeFetch(() => json({ success: true, approved: true, activity_log_id: 41 }));
     getSignedHeaders.mockImplementation(async (_signer: unknown, purpose: string) => {
@@ -230,6 +264,8 @@ describe("processB2BBuyOrder fails closed", () => {
       expect(err).toBeInstanceOf(P2PError);
       expect(err.code).toBe("SCREENING_SIGN_FAILED");
       expect(err.retryable).toBe(true);
+      // The prompt is still open in the wallet: the user must deal with it first.
+      expect(err.userMessage).toMatch(/open in your wallet/i);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(placeOrder).not.toHaveBeenCalled();
     } finally {

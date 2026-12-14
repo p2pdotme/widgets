@@ -21,6 +21,7 @@ import {
   screeningConfigError,
   screeningLogError,
   screeningSignError,
+  SIGNATURE_PROMPT_TIMEOUT,
   screeningSignerMissingError,
   type P2PErrorContext,
 } from "./errors";
@@ -410,8 +411,12 @@ async function signScreening(
     timer = setTimeout(
       () =>
         reject(
-          new Error(
-            `Wallet didn't answer the ${action} signature request within ${SIGNATURE_TIMEOUT_MS / 1000} s`,
+          Object.assign(
+            new Error(
+              `Wallet didn't answer the ${action} signature request within ${SIGNATURE_TIMEOUT_MS / 1000} s`,
+            ),
+            // The prompt stays open in the wallet: screeningSignError says so.
+            { name: SIGNATURE_PROMPT_TIMEOUT },
           ),
         ),
       SIGNATURE_TIMEOUT_MS,

@@ -897,6 +897,21 @@ export function screeningSignError(
       cause: err,
     });
   }
+  // A prompt still open in the wallet (we gave up waiting on it, or the
+  // wallet refused a second one with -32002) blocks every retry until the
+  // user answers or closes it, so say that rather than "try again".
+  if (isPromptStillOpen(err)) {
+    return new P2PError({
+      code: "SCREENING_SIGN_FAILED",
+      category: "screening",
+      userMessage:
+        "You have a signature request open in your wallet. Approve or close it, then try again.",
+      devMessage: `Screening signature request still open in the wallet: ${cause.message}`,
+      retryable: true,
+      context: cause.context,
+      cause: err,
+    });
+  }
   // A wallet that can't do personal_sign at all fails the same way every
   // time, so it isn't offered a retry.
   const unsupported = isUnsupportedMethod(err);
@@ -913,13 +928,34 @@ export function screeningSignError(
   });
 }
 
-/** EIP-1193 4200 (unsupported method), however the wallet words it. */
+/** Name of the error the widget raises when it stops waiting on a signature prompt. */
+export const SIGNATURE_PROMPT_TIMEOUT = "SignaturePromptTimeout";
+
+/**
+ * The signature prompt is still open in the wallet: the widget stopped
+ * waiting on it, or the wallet refused a new one because one is pending
+ * (JSON-RPC -32002, "already pending").
+ */
+function isPromptStillOpen(err: unknown): boolean {
+  for (const node of walkCauseChain(err)) {
+    const n = node as any;
+    if (n?.name === SIGNATURE_PROMPT_TIMEOUT || n?.code === -32002) return true;
+    const msg = `${n?.shortMessage ?? ""} ${n?.message ?? ""}`;
+    if (/already pending/i.test(msg)) return true;
+  }
+  return false;
+}
+
+/**
+ * The wallet can't sign this message at all: EIP-1193 4200 (unsupported
+ * method), JSON-RPC -32601 (method not found), or either worded as text.
+ */
 function isUnsupportedMethod(err: unknown): boolean {
   for (const node of walkCauseChain(err)) {
     const n = node as any;
-    if (n?.code === 4200) return true;
+    if (n?.code === 4200 || n?.code === -32601) return true;
     const msg = `${n?.shortMessage ?? ""} ${n?.message ?? ""}`;
-    if (/(?:method|personal_sign|eth_sign|signMessage)\b[^.]*\bnot supported|unsupported method|does not support (?:the )?(?:personal_sign|signMessage)/i.test(msg)) {
+    if (/method not found|(?:method|personal_sign|eth_sign|signMessage)\b[^.]*\bnot supported|unsupported method|does not support (?:the )?(?:personal_sign|signMessage)/i.test(msg)) {
       return true;
     }
   }

@@ -1226,7 +1226,7 @@ export function Checkout(props: CheckoutProps) {
                 isn't re-submitted, and re-screened, on a loop. */}
             {state.errorRetryable
               ? hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={handlePlaceOrder}>Try again</button>
-              : <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={dismissError}>Back</button>}
+              : hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 20 }} onClick={dismissError}>Back</button>}
           </div>
         )}
       </div>
