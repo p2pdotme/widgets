@@ -683,7 +683,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     let readsDone = false;
     // An id that can't be an on-chain order (a host's own id) is missing
     // outright: no read can ever find it.
-    if (!/^\d+$/.test(readFor)) {
+    let asNumber: bigint | null = null;
+    try { asNumber = BigInt(readFor); } catch { /* not a number in any base */ }
+    if (asNumber === null || asNumber < 0n) {
       if (state.phase === "checkout") {
         removeStoredOrder(readFor);
         dispatch({ type: "RESUMABLE_CLEARED" });
@@ -815,6 +817,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // network.
       if (stale()) return;
       if (readsDone || !(err instanceof BaseError)) return;
+      // A revert or an empty answer is the contract or its address, not the
+      // network: retrying fixes nothing, so it isn't "can't reach".
+      if (err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null) return;
       if (state.phase !== "placed" && state.phase !== "accepted" && state.phase !== "paid") return;
       failedStatusReads.current += 1;
       if (failedStatusReads.current >= STATUS_UNREACHABLE_AFTER_FAILURES) {

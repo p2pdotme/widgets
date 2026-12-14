@@ -471,6 +471,12 @@ export function Checkout(props: CheckoutProps) {
 
   const stepIndex = state.phase === "completed" ? 3 : state.phase === "paid" ? 2 : state.phase === "accepted" ? 1 : 0;
   const hasPlaceOrder = Boolean(placeOrder);
+  // Every way out of the can't-find-this-order screen (header ×, the modal's
+  // own close, the Close button) drops the dead id from the resume store.
+  const closeWidget = onClose && (() => {
+    if (state.orderMissing) dropMissingOrder();
+    onClose();
+  });
 
   // Narrow the gate union once so the JSX render block doesn't have to
   // re-check `gate !== "loading"` on every property access. `rejection`
@@ -503,7 +509,7 @@ export function Checkout(props: CheckoutProps) {
           }}>DEMO</span>}
         </div>
         {mode === "modal" && onClose && (
-          <button onClick={onClose} style={{
+          <button onClick={closeWidget} style={{
             width: 28, height: 28, borderRadius: radius.sm, border: "none",
             background: "transparent", cursor: "pointer", fontSize: 18, color: color.textMuted,
           }}>×</button>
@@ -796,7 +802,7 @@ export function Checkout(props: CheckoutProps) {
                     <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
                   </div>
                   {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
-                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={() => { dropMissingOrder(); onClose(); }}>Close</button>}
+                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={closeWidget}>Close</button>}
                   {!hasPlaceOrder && !onClose && <p style={{ ...S.muted, margin: "8px 0 0" }}>You can leave this page.</p>}
                 </div>
               )}
@@ -1350,6 +1356,6 @@ export function Checkout(props: CheckoutProps) {
     </div>
   );
 
-  if (mode === "modal") return <Modal open={open} onClose={onClose} themeStyle={themeStyle}>{content}</Modal>;
+  if (mode === "modal") return <Modal open={open} onClose={closeWidget ?? onClose} themeStyle={themeStyle}>{content}</Modal>;
   return <div style={{ ...S.card, overflow: "hidden" }}>{content}</div>;
 }

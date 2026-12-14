@@ -285,6 +285,14 @@ describe("order poll: waits get an end", () => {
     expect(result.current.state.orderMissing).toBe(true);
   });
 
+  it("a hex order id is read like any other, not called missing", async () => {
+    chain = { status: 0, placedTimestamp: CHAIN_NOW - 60n };
+    const { result } = track("0xe1f0f");
+    await polls(1);
+    expect(result.current.state.orderMissing).toBe(false);
+    expect(result.current.state.placedDeadlineMs).not.toBeNull();
+  });
+
   it("flaky config answers never pin the defaults: a later read still gets the real window", async () => {
     chain = { status: 0, placedTimestamp: CHAIN_NOW - 200n, expiry: { placedExpiry: 120, acceptedExpiry: 300, paidExpiry: 300 }, expiryError: "empty" };
     const { result } = track();

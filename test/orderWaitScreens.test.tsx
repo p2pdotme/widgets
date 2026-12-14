@@ -140,6 +140,7 @@ const override = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
   // Applied while the demo order sits in "placed" (the matching wait).
   placed: null as null | Record<string, unknown>,
+  dropMissingOrder: null as null | (() => void),
 }));
 
 vi.mock("../src/core/order-machine", async (importOriginal) => {
@@ -149,7 +150,10 @@ vi.mock("../src/core/order-machine", async (importOriginal) => {
     useOrderMachine: (opts: Parameters<typeof actual.useOrderMachine>[0]) => {
       const m = actual.useOrderMachine(opts);
       if (override.placed && m.state.phase === "placed") {
-        return { ...m, state: { ...m.state, ...override.placed } };
+        return {
+          ...m, state: { ...m.state, ...override.placed },
+          ...(override.dropMissingOrder ? { dropMissingOrder: override.dropMissingOrder } : {}),
+        };
       }
       return override.current && (m.state.phase === "paid" || m.state.phase === "completed")
         ? { ...m, state: { ...m.state, ...override.current } }
@@ -171,9 +175,10 @@ const stubSigner = {
   sendTransaction: vi.fn(async () => ({ hash: "0xtx" as `0x${string}` })),
 };
 
-function renderCheckout() {
+function renderCheckout(extra: Record<string, unknown> = {}) {
   return render(
     <Checkout
+      {...extra}
       demo
       mode="modal"
       open
@@ -339,6 +344,19 @@ describe("Checkout — matching wait", () => {
     expect(screen.getByText(/Don't send money for it/)).toBeInTheDocument();
     expect(screen.queryByText(/nothing is owed/)).not.toBeInTheDocument();
     expect(screen.getByText(/^Order #demo\d+$/)).toBeInTheDocument();
+  });
+
+  it("closing the missing-order screen with the header × also drops the dead id", async () => {
+    override.placed = { orderMissing: true };
+    const drop = vi.fn();
+    override.dropMissingOrder = drop;
+    const onClose = vi.fn();
+    renderCheckout({ onClose });
+    await placeOnly();
+    fireEvent.click(screen.getByRole("button", { name: "×" }));
+    expect(drop).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    override.dropMissingOrder = null;
   });
 
   it("failing status reads show a notice while the poll keeps trying", async () => {
