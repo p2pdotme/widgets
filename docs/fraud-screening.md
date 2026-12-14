@@ -92,8 +92,9 @@ For wagmi/viem, `walletClient.signMessage({ message })` works the same shape.
 That's the whole integration. After this is wired, on every Pay-now click the
 widget fires three calls in this order:
 
-1. `POST /api/v1/activity-logs/b2b-buy-order` (encrypted log) → `200 {activity_log_id}`
-2. Your existing `placeOrder` callback (the on-chain `userPlaceOrder` tx)
+1. `POST /api/v1/activity-logs/b2b-buy-order` (encrypted log) → `200 {approved, activity_log_id}`
+2. Your existing `placeOrder` callback (the on-chain `userPlaceOrder` tx),
+   **only if step 1 answered `approved: true`** (see §6)
 3. `PATCH /api/v1/activity-logs/link-order` (fire-and-forget, links the orderId) → `200`
 
 Once step 3 lands, the merchant app's poll sees `screened: true, status: approved`
@@ -111,10 +112,9 @@ Open DevTools → Network → click Pay-now. Expect:
 | (on-chain tx in your provider's logs) | confirms |
 | `PATCH …/link-order` | `200 {success:true}` |
 
-If only the on-chain tx fires, either step 2 or step 3 of the integration is
-missing. Check the browser console — the widget logs
-`[p2p-widget] screening configured but signer.signMessage is missing…`
-when `signMessage` is absent.
+If only the on-chain tx fires, the `screening` prop isn't reaching
+`<Checkout>` (step 3). If `signMessage` is missing from the signer, Pay-now
+fails with `SCREENING_SIGNER_MISSING` and no order is placed (step 2).
 
 ---
 
@@ -122,7 +122,8 @@ when `signMessage` is absent.
 
 | HTTP / symptom | Cause | Fix |
 |---|---|---|
-| **No fraud-engine requests at all** | `screening` prop not passed, OR `signMessage` not on signer | revisit step 2 + step 3 |
+| **No fraud-engine requests at all** | `screening` prop not passed | revisit step 3 |
+| `SCREENING_SIGNER_MISSING`, no order placed | `signMessage` not on signer | revisit step 2 |
 | `400 Failed to decrypt payload` | `VITE_FRAUD_ENGINE_ENCRYPTION_KEY` doesn't match our backend | use the exact value we provided |
 | `401 Signature expired` | client clock > 5 min off | sync system clock |
 | `401 Signature does not match signer` | smart wallet signs with admin EOA but `address` is the smart account | set `signerAddress` on the `CheckoutSigner` to the admin EOA |
@@ -131,16 +132,35 @@ when `signMessage` is absent.
 
 ---
 
-## 6. Fail-open guarantees
+## 6. Fail-closed guarantees (since 1.13.1)
 
-- Fraud-engine outage → step 1 fails, step 2 still runs, step 3 is skipped.
-  **Order is placed**, but merchant app will reject it (no screening record);
-  the user can retry once the engine recovers.
-- `signMessage` not implemented → steps 1 and 3 both skipped, step 2 runs.
-  Same outcome.
+Once `screening` is configured, the widget places a buy **only** when step 1
+answers `approved: true`. Anything else stops the buy before your
+`placeOrder` runs, and `onError` gets a `P2PError`:
 
-Screening can never block a buy on widget-side bugs, but every order needs the
-screening record to be accepted by merchants — so don't ship without it.
+| What happened | `err.code` | Retryable |
+|---|---|---|
+| Backend answered `approved: false` | `SCREENING_REJECTED` | no |
+| User declined a signature request (fingerprint log or screening) | `SCREENING_SIGN_REJECTED` | yes |
+| The wallet failed to sign for another reason, or left the prompt unanswered for 2 minutes (the message then asks the user to close the open request first, as it does when the wallet refuses a new one as "already pending") | `SCREENING_SIGN_FAILED` | yes (no, for a wallet that can't sign at all: EIP-1193 4200, JSON-RPC -32601, or an unsupported-method message) |
+| Network error, 30 s timeout, 5xx / 408 / 429 | `SCREENING_API_ERROR` | yes |
+| Any other 4xx (see §5; a 401 `Signature expired` means the device clock is off and says so), a 200 that isn't JSON or has no `approved` decision (wrong `apiUrl`), an approval without `activity_log_id`, or a payload that couldn't be encrypted (bad key, no `crypto.subtle` outside HTTPS) | `SCREENING_CONFIG_ERROR` | no |
+| `signer.signMessage` missing | `SCREENING_SIGNER_MISSING` | no (host setup bug) |
+
+The user sees the error screen, with **Try again** for a retryable error and
+**Back** (to the checkout form) for the others; nothing is charged. Before 1.13.1
+these failures (except `approved: false`) were fail-open: the order was
+placed unscreened.
+
+A response with `liveliness_required: true` is not an error: if the host
+configured the [liveness gate](./liveness-gate.md) and the user isn't verified
+yet, the widget opens the liveness step instead of placing (no `onError`).
+Without a `liveness` config the flag is ignored and the approved order is
+placed.
+
+Still fail-open, because the order is unaffected: the fingerprint log sent
+before step 1 (except a declined or failed signature, above), and the step 3
+`link-order` call after the order is placed.
 
 ---
 

@@ -76,6 +76,9 @@ interface OrderState {
   // null, so nothing can render or QR-encode a placeholder as the address.
   decryptFailed: boolean;
   error: string | null;
+  // False when the error screen's failure can't succeed on a plain retry
+  // (P2PError.retryable === false): the screen offers Back, not Try again.
+  errorRetryable: boolean;
   // Pre-order quote — `buyPrice` is fiat-per-USDC at 6 decimals, fetched from
   // the diamond's `getPriceConfig`. Used to derive the routing `fiatAmount`
   // and to render the price breakdown before the user clicks "Pay now".
@@ -137,7 +140,9 @@ type OrderAction =
   | { type: "PAID" }
   | { type: "COMPLETED" }
   | { type: "CANCELLED" }
-  | { type: "ERROR"; message: string }
+  | { type: "ERROR"; message: string; retryable?: boolean }
+  // Leave the error screen for the checkout form (non-retryable errors).
+  | { type: "ERROR_DISMISSED" }
   | { type: "INLINE_ERROR"; message: string | null }
   | { type: "PRICE_CONFIG"; currency: string; buyPrice: bigint; smallOrderThreshold: bigint; smallOrderFixedFee: bigint }
   | { type: "PRICE_CONFIG_FAILED" }
@@ -169,7 +174,7 @@ type OrderAction =
 export const INITIAL: OrderState = {
   phase: "checkout", orderId: null, txHash: null,
   usdcAmount: null, fiatAmount: null, currency: "INR",
-  decryptedUpi: null, decryptFailed: false, error: null,
+  decryptedUpi: null, decryptFailed: false, error: null, errorRetryable: true,
   buyPrice: null, smallOrderThreshold: null, smallOrderFixedFee: null,
   fee: null, actualUsdcAmount: null,
   acceptedTimestamp: null,
@@ -196,7 +201,13 @@ export function reducer(state: OrderState, action: OrderAction): OrderState {
     case "PAID": return { ...state, phase: "paid", error: null };
     case "COMPLETED": return { ...state, phase: "completed" };
     case "CANCELLED": return { ...state, phase: "cancelled", error: null };
-    case "ERROR": return { ...state, phase: "error", error: action.message };
+    case "ERROR": return {
+      ...state, phase: "error", error: action.message,
+      errorRetryable: action.retryable ?? true,
+    };
+    case "ERROR_DISMISSED": return state.phase === "error"
+      ? { ...state, phase: "checkout", error: null, errorRetryable: true }
+      : state;
     case "INLINE_ERROR": return { ...state, error: action.message };
     case "PRICE_CONFIG": return {
       ...state, currency: action.currency, buyPrice: action.buyPrice,
@@ -883,7 +894,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         dispatch({ type: "LIVENESS_REQUIRED" });
         return;
       }
-      dispatch({ type: "ERROR", message: p2p.userMessage });
+      dispatch({ type: "ERROR", message: p2p.userMessage, retryable: p2p.retryable });
       opts.onError?.(p2p);
     }
   }, [opts]);
@@ -942,6 +953,9 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       dispatch({ type: "INLINE_ERROR", message: p2p.userMessage });
     }
   }, [state.orderId, opts]);
+
+  // Leave the error screen for the checkout form (non-retryable errors).
+  const dismissError = useCallback(() => dispatch({ type: "ERROR_DISMISSED" }), []);
 
   // Run the one-time liveness check: open the hosted wizard in a popup, redeem
   // the returned code for an attestation, and submit it on-chain. Mirrors the
@@ -1010,6 +1024,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     markPaid,
     cancelOrder,
     startLivenessVerification,
+    dismissError,
     // Effective order amount + its resolution status, so the widget renders
     // the breakdown / gates the Pay button consistently in both usdcAmount
     // and fiatChargeAmount modes.

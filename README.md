@@ -1634,10 +1634,20 @@ on-chain `orderId` back once it's known. The merchant app then sees the order
 as screened+approved and accepts it. Without this, merchants serving B2B
 orders won't see screening metadata and will reject the order.
 
-The B2B log endpoint is a **passthrough**: it persists the encrypted payload
-and always returns approved — no SEON, watchlist, or risk scoring runs. It
-exists so merchant-app's existing `/order-statuses` lookup uniformly answers
-`screened: true, status: approved` for orders that came through the widget.
+The B2B log endpoint persists the encrypted payload and **approves by
+default**: no SEON or risk scoring runs. It rejects (`approved: false`, with a
+`reason`) only at its pre-trade gates:
+
+| `reason` | When |
+|---|---|
+| `user_blacklisted` | The wallet is blacklisted on p2p.me. |
+| `user_restricted` | The wallet is temporarily restricted after repeated cancellations (`restricted_until` says until when). |
+| `order_in_progress` | The wallet already has a B2B order in progress. |
+| `cluster_blacklisted` | The device belongs to a blacklisted B2B cluster on this domain (when that check is enabled). |
+
+A rejection reaches `onError` as `SCREENING_REJECTED` and no order is placed.
+Merchant-app's existing `/order-statuses` lookup reads this record; that is
+how merchants see an order from the widget as screened.
 
 ### Wiring
 
@@ -1681,9 +1691,15 @@ or `REACT_APP_…` for CRA.
 | `VITE_FRAUD_ENGINE_ENCRYPTION_KEY` | ✅ | 64-char hex AES-256-GCM key. Must match the backend's `SEON_ENCRYPTION_KEY` for that environment. |
 | `VITE_FRAUD_ENGINE_ORDER_SOURCE` | — | Free-form analytics tag stored on each activity log. |
 
-If `screening` is omitted or `signer.signMessage` is missing, the widget runs
-the existing `placeOrder` path with no screening (orders will not be visible
-to the merchant-app screening lookup).
+If `screening` is omitted, the widget runs the existing `placeOrder` path with
+no screening (orders will not be visible to the merchant-app screening lookup).
+
+Once `screening` is passed, screening **fails closed** (since 1.13.1): the
+widget calls `placeOrder` only when the fraud engine answers
+`approved: true`. A declined or failed signature, a network error or timeout,
+a non-2xx, a response without a decision, or a signer with no `signMessage`
+stops the buy with a `P2PError` (codes below) and nothing is placed. See
+[docs/fraud-screening.md §6](./docs/fraud-screening.md#6-fail-closed-guarantees-since-1131).
 
 ---
 
@@ -1737,7 +1753,12 @@ context so it shows up in Sentry / DataDog without extra wiring.
 | `NETWORK_RPC_UNREACHABLE` / `NETWORK_TIMEOUT` | network | RPC fetch failed / timed out. |
 | `ROUTING_NO_MERCHANTS` | routing | SDK couldn't pick a circle (replaces internal "No eligible circles" jargon). |
 | `ROUTING_MISSING_INPUTS` | validation | You omitted `circleId` but also didn't pass `subgraphUrl` + `usdcAddress` + an amount (`usdcAmount` or `fiatChargeAmount`). |
-| `SCREENING_API_ERROR` | screening | Fraud-engine returned non-2xx. **Fail-open** — the order still proceeds. |
+| `SCREENING_API_ERROR` | screening | Screening got no answer: network error, 30 s timeout, 5xx / 408 / 429. **Fail-closed** — the order is not placed; retryable. Also logged (never shown) when a fail-open fingerprint-log or link-order call fails. |
+| `SCREENING_CONFIG_ERROR` | validation | The fraud engine refused the request with another 4xx (wrong key or URL, signer mismatch, device clock off, denylisted signer), answered 200 without a decision (wrong `apiUrl`), or the payload couldn't be encrypted. The order is not placed; not retryable. |
+| `SCREENING_SIGN_REJECTED` | screening | User declined a screening signature request. The order is not placed; retryable. |
+| `SCREENING_SIGN_FAILED` | screening | The wallet failed to sign a screening request for another reason, or left it unanswered for 2 minutes. The order is not placed; retryable, except for a wallet that can't sign at all (EIP-1193 4200, JSON-RPC -32601, or an unsupported-method message). A prompt left open, or refused as "already pending", asks the user to close it first. |
+| `SCREENING_SIGNER_MISSING` | validation | `screening` is configured but `signer.signMessage` is missing. The order is not placed. |
+| `SCREENING_REJECTED` | screening | Fraud engine answered `approved: false` (`err.context.screeningReason` says why). Not retryable. |
 | `ENCRYPTION_PREFLIGHT_FAILED` / `ENCRYPTION_FAILED` | encryption | Crypto polyfills missing, or encrypt step failed at ACCEPTED handoff. |
 | `ORDER_BAD_STATUS` | order | You tried to retry-deliver an order that's no longer in `ACCEPTED`. |
 | `UNKNOWN` | unknown | Fall-through. The original message is still in `err.userMessage`. |
