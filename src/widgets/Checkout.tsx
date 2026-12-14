@@ -789,9 +789,12 @@ export function Checkout(props: CheckoutProps) {
                   <CenterStatus
                     icon={<XIcon />}
                     title="Can't find this order"
-                    subtitle={`Order #${state.orderId} isn't on the network this checkout reads, so no seller can take it, and nothing is owed for it.`}
+                    subtitle="This checkout can't see this order on the network it reads. Don't send money for it. If you already did, contact support with the order number."
                     variant="danger"
                   />
+                  <div style={{ margin: "0 0 8px" }}>
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                  </div>
                   {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
                   {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={() => { dropMissingOrder(); onClose(); }}>Close</button>}
                   {!hasPlaceOrder && !onClose && <p style={{ ...S.muted, margin: "8px 0 0" }}>You can leave this page.</p>}

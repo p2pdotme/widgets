@@ -326,6 +326,11 @@ describe("Checkout — matching wait", () => {
 
     expect(screen.getByText("Can't find this order")).toBeInTheDocument();
     expect(screen.queryByText("Matching your order")).not.toBeInTheDocument();
+    // No promise that nothing is owed (the id may live on another deployment):
+    // say not to pay, and give the order number for support.
+    expect(screen.getByText(/Don't send money for it/)).toBeInTheDocument();
+    expect(screen.queryByText(/nothing is owed/)).not.toBeInTheDocument();
+    expect(screen.getByText(/^Order #demo\d+$/)).toBeInTheDocument();
   });
 
   it("failing status reads show a notice while the poll keeps trying", async () => {
