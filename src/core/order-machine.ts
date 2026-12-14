@@ -254,13 +254,19 @@ export function strongerCancelReason(given: CancelReason | undefined, phase: Che
 /**
  * Cancel reason from what the chain recorded before the cancel. The Diamond's
  * cancel zeroes the fee and actual amounts but keeps the accepted / paid
- * timestamps, so these still say how far the order got.
+ * timestamps and the accepting merchant, so these still say how far the order
+ * got. Orders from before the timestamps existed have both at 0; for those
+ * the merchant (set on accept, never cleared) still shows a seller took it.
  */
-export function cancelReasonFromChain(acceptedTs: bigint, paidTs: bigint): CancelReason {
+export function cancelReasonFromChain(acceptedTs: bigint, paidTs: bigint, acceptedMerchant?: string): CancelReason {
   if (paidTs > 0n) return "payment-unconfirmed";
   if (acceptedTs > 0n) return "after-accept";
+  if (acceptedMerchant && !/^0x0{40}$/i.test(acceptedMerchant)) return "after-accept";
   return "not-matched";
 }
+
+const reasonFromReads = (o: any, d: any): CancelReason =>
+  cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n), o?.acceptedMerchant);
 
 type OrderAction =
   | { type: "PLACING" }
@@ -700,7 +706,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
           removeStoredOrder(state.orderId);
           dispatch({
             type: "CANCELLED",
-            reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
+            reason: reasonFromReads(o, d),
           });
           tellHostEnd("cancel", state.orderId);
         }
@@ -1001,7 +1007,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         removeStoredOrder(orderId);
         dispatch({
           type: "CANCELLED",
-          reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)),
+          reason: reasonFromReads(o, d),
         });
         tellHostEnd("cancel", orderId);
         return;
@@ -1257,7 +1263,12 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
     if (!state.orderId) return;
     if (opts.demo) {
       dispatch({ type: "PAID" });
-      setTimeout(() => { dispatch({ type: "COMPLETED" }); opts.onComplete?.(state.orderId!); }, 10000);
+      const demoId = state.orderId;
+      setTimeout(() => {
+        if (stateRef.current.orderId !== demoId) return;
+        dispatch({ type: "COMPLETED" });
+        tellHostEnd("complete", demoId);
+      }, 10000);
       return;
     }
     dispatch({ type: "INLINE_ERROR", message: null });
@@ -1334,11 +1345,11 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
       // ask the chain too, and never claim "not charged" if it was taken.
       let reason: CancelReason = stateRef.current.phase === "accepted" ? "after-accept" : "user";
       try {
-        const d = (await publicClient.readContract({
-          address: opts.diamondAddress, abi: DIAMOND_ABI,
-          functionName: "getAdditionalOrderDetails", args: [BigInt(state.orderId)],
-        })) as any;
-        reason = maxCancelReason(reason, cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)));
+        const [o, d] = (await Promise.all([
+          publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getOrdersById", args: [BigInt(state.orderId)] }),
+          publicClient.readContract({ address: opts.diamondAddress, abi: DIAMOND_ABI, functionName: "getAdditionalOrderDetails", args: [BigInt(state.orderId)] }),
+        ])) as [any, any];
+        reason = maxCancelReason(reason, reasonFromReads(o, d));
       } catch {
         // The local phase is the best we have.
       }
@@ -1358,7 +1369,7 @@ export function useOrderMachine(opts: UseOrderMachineOpts) {
         ])) as [any, any];
         if (Number(o.status) === OrderStatus.CANCELLED) {
           removeStoredOrder(state.orderId);
-          dispatch({ type: "CANCELLED", reason: cancelReasonFromChain(BigInt(d.acceptedTimestamp ?? 0n), BigInt(d.paidTimestamp ?? 0n)) });
+          dispatch({ type: "CANCELLED", reason: reasonFromReads(o, d) });
           tellHostEnd("cancel", state.orderId);
           return;
         }

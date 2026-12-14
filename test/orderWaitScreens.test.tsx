@@ -118,6 +118,8 @@ describe("paid deadline + cancel reason (pure)", () => {
 
   it("reads the reason from the chain's timestamps (a cancel keeps them)", () => {
     expect(cancelReasonFromChain(0n, 0n)).toBe("not-matched");
+    expect(cancelReasonFromChain(0n, 0n, `0x${"0".repeat(40)}`)).toBe("not-matched");
+    expect(cancelReasonFromChain(0n, 0n, "0x1111111111111111111111111111111111111111")).toBe("after-accept");
     expect(cancelReasonFromChain(1_796_992_938n, 0n)).toBe("after-accept");
     expect(cancelReasonFromChain(1_796_992_938n, 1_796_992_946n)).toBe("payment-unconfirmed");
   });

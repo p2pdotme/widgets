@@ -47,6 +47,7 @@ type Chain = {
   fail?: boolean;
   // Reads answer after this long, from the chain state when they were sent.
   delayMs?: number;
+  acceptedMerchant?: string;
   // getOrderExpiry only: "transport" = RPC error (retry), "revert" = no
   // getter, "empty" = a node answered "0x" (retry), "otherRevert" = a bare
   // "execution reverted" from a node (retry).
@@ -80,6 +81,7 @@ function wire() {
           amount: 50_000_000n,
           fiatAmount: 295_000_000n,
           encUpi: "",
+          acceptedMerchant: chain.acceptedMerchant ?? `0x${"0".repeat(40)}`,
         };
       case "getAdditionalOrderDetails":
         return {
@@ -214,6 +216,13 @@ describe("order poll: waits get an end", () => {
     const { result } = track();
     await polls(0);
     expect(result.current.state.cancelReason).toBe("not-matched");
+  });
+
+  it("a cancelled legacy order (no timestamps) that a seller had taken never says 'not charged'", async () => {
+    chain = { status: 4, placedTimestamp: CHAIN_NOW - 900n, acceptedMerchant: "0x1111111111111111111111111111111111111111" };
+    const { result } = track();
+    await polls(0);
+    expect(result.current.state.cancelReason).toBe("after-accept");
   });
 
   it("a failed config read is retried, never swapped for the default window", async () => {
