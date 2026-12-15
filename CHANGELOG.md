@@ -7,6 +7,14 @@ and the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. While
 the package is `0.x`, minor releases may introduce additive prop changes;
 patch releases stay backward-compatible.
 
+## [1.13.1](https://github.com/p2pdotme/widgets/compare/v1.13.0...v1.13.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **screening:** fail closed when screening is configured ([#97](https://github.com/p2pdotme/widgets/issues/97)) ([2848884](https://github.com/p2pdotme/widgets/commit/2848884650abcc652062d0f81c6af35b00433424))
+* **checkout:** give every order wait an end, and fail clearly when it can't ([#98](https://github.com/p2pdotme/widgets/issues/98)) ([cc29692](https://github.com/p2pdotme/widgets/commit/cc296924678e23fdfd50be826dd3ee65719a6a8e))
+
 ## [1.13.0](https://github.com/p2pdotme/widgets/compare/v1.12.0...v1.13.0) (2026-12-11)
 
 
