@@ -245,6 +245,30 @@ export const DIAMOND_ABI = [
       },
     ],
   },
+  // Per-currency order expiry windows in seconds (orderType 0 = BUY). All
+  // zero = "use the contract defaults" (see `paidWindowSeconds`). Static
+  // config, so unlike `getOrderExpiresAt` the answer doesn't depend on which
+  // block a load-balanced RPC node has reached.
+  {
+    name: "getOrderExpiry",
+    type: "function",
+    stateMutability: "view",
+    inputs: [
+      { name: "currency", type: "bytes32" },
+      { name: "orderType", type: "uint8" },
+    ],
+    outputs: [
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "placedExpiry", type: "uint32" },
+          { name: "acceptedExpiry", type: "uint32" },
+          { name: "paidExpiry", type: "uint32" },
+        ],
+      },
+    ],
+  },
 ] as const;
 
 /**

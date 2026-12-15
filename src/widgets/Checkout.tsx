@@ -161,7 +161,7 @@ export function Checkout(props: CheckoutProps) {
   }, [dropdownOpen]);
 
   const {
-    state, handlePlaceOrder, markPaid, cancelOrder, startLivenessVerification,
+    state, handlePlaceOrder, markPaid, cancelOrder, startNewPayment, dropMissingOrder, startLivenessVerification,
     dismissError, resolvedUsdcAmount, amountStatus, gate,
   } = useOrderMachine({
     orderId: initialOrderId, placeOrder,
@@ -238,10 +238,12 @@ export function Checkout(props: CheckoutProps) {
     confirmRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
   }, [returnedFromPayment]);
 
-  const copy = (text: string, label: string) => {
+  // `marksPaymentStep`: copying payment details counts as starting the
+  // payment; copying an order number for support doesn't.
+  const copy = (text: string, label: string, marksPaymentStep = true) => {
     navigator.clipboard.writeText(text);
     setCopied(label);
-    setPaymentIntent(true);
+    if (marksPaymentStep) setPaymentIntent(true);
     setTimeout(() => setCopied(null), 1400);
   };
 
@@ -269,6 +271,29 @@ export function Checkout(props: CheckoutProps) {
   // Same tick as the hero CountdownRing, reused as text under the CTA so the
   // deadline reads as a deadline *to confirm*, not just a deadline to pay.
   const acceptedRemaining = useCountdown(state.phase === "accepted" ? acceptedDeadline : null);
+
+  // The seller's deadline to confirm a paid order (on-chain paid time + the
+  // currency's paid window). Without it the "Verifying your payment" spinner
+  // ran with no end until the protocol cancelled the order minutes later.
+  const paidDeadline = state.paidDeadlineMs;
+  // The hook only drives the once-a-second re-render; the value is computed
+  // here because the hook's state lags one render behind a new deadline, which
+  // would flash the "window closed" panel as the paid screen first appears.
+  useCountdown(state.phase === "paid" ? paidDeadline : null);
+  const paidRemaining = paidDeadline !== null ? Math.max(0, paidDeadline - Date.now()) : 0;
+  const paidWindowClosed = paidDeadline !== null && paidRemaining === 0;
+  // The matching wait's end: the order's on-chain placed time + the
+  // currency's placed window. After it the protocol cancels an order no
+  // seller took; before this the screen promised "2-3 minutes" and never said
+  // what happens when nobody comes.
+  const placedDeadline = state.placedDeadlineMs;
+  useCountdown(state.phase === "placed" ? placedDeadline : null);
+  const placedRemaining = placedDeadline !== null ? Math.max(0, placedDeadline - Date.now()) : 0;
+  const placedWindowClosed = placedDeadline !== null && placedRemaining === 0;
+  // A cancel the user may have paid into: they marked it paid, or the seller
+  // had given them payment details. Never tell them "you were not charged".
+  const cancelledAfterPayDetails =
+    state.cancelReason === "payment-unconfirmed" || state.cancelReason === "after-accept";
 
   // The slim pinned bar exists only to recover a CTA that has scrolled away.
   // Suppressed once the window closes, since `paidBuyOrder` reverts past it —
@@ -448,6 +473,12 @@ export function Checkout(props: CheckoutProps) {
 
   const stepIndex = state.phase === "completed" ? 3 : state.phase === "paid" ? 2 : state.phase === "accepted" ? 1 : 0;
   const hasPlaceOrder = Boolean(placeOrder);
+  // Every way out of the can't-find-this-order screen (header ×, the modal's
+  // own close, the Close button) drops the dead id from the resume store.
+  const closeWidget = onClose && (() => {
+    if (state.orderMissing) dropMissingOrder();
+    onClose();
+  });
 
   // Narrow the gate union once so the JSX render block doesn't have to
   // re-check `gate !== "loading"` on every property access. `rejection`
@@ -480,7 +511,7 @@ export function Checkout(props: CheckoutProps) {
           }}>DEMO</span>}
         </div>
         {mode === "modal" && onClose && (
-          <button onClick={onClose} style={{
+          <button onClick={closeWidget} style={{
             width: 28, height: 28, borderRadius: radius.sm, border: "none",
             background: "transparent", cursor: "pointer", fontSize: 18, color: color.textMuted,
           }}>×</button>
@@ -753,9 +784,61 @@ export function Checkout(props: CheckoutProps) {
             <Stepper stepIndex={stepIndex} />
             <div style={{ ...S.card, padding: "32px", marginTop: 16 }}>
 
-              {state.phase === "placed" && (
+              {/* Status reads keep failing: the poll retries, but say so
+                  rather than spin as if nothing were wrong. */}
+              {state.statusUnreachable && ["placed", "accepted", "paid"].includes(state.phase) && (
+                <p role="status" style={{ ...S.faint, textAlign: "center", color: color.warning, margin: "0 0 12px" }}>
+                  Can't reach the network to check this order. Still trying…
+                </p>
+              )}
+
+              {state.phase === "placed" && state.orderMissing && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<XIcon />}
+                    title="Can't find this order"
+                    subtitle="This checkout can't see this order on the network it reads. Don't send money for it. If you already did, contact support with the order number."
+                    variant="danger"
+                  />
+                  <div style={{ margin: "0 0 8px" }}>
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
+                  </div>
+                  {hasPlaceOrder && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={startNewPayment}>Start a new payment</button>}
+                  {onClose && <button style={{ ...(hasPlaceOrder ? S.ghostBtn : S.primaryBtn), width: "100%", marginTop: 8 }} onClick={closeWidget}>Close</button>}
+                  {!hasPlaceOrder && !onClose && <p style={{ ...S.muted, margin: "8px 0 0" }}>You can leave this page.</p>}
+                </div>
+              )}
+
+              {state.phase === "placed" && !state.orderMissing && !placedWindowClosed && (
                 <CenterStatus icon={<PulseDot />} title="Matching your order"
-                  subtitle={`Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. This typically takes 2-3 minutes.`} />
+                  subtitle={placedDeadline !== null
+                    ? `Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. If no one takes it within ${formatCountdown(placedRemaining)}, it's cancelled automatically and you won't be charged.`
+                    : `Order #${state.orderId}: We're matching your cash payment with someone who will deliver USDC for this checkout. This usually takes under 3 minutes.`} />
+              )}
+
+              {/* The placed window ran out with no seller. The keeper cancels
+                  it shortly (the poll then shows the cancelled screen); the
+                  user can also cancel it now rather than wait. */}
+              {state.phase === "placed" && !state.orderMissing && placedWindowClosed && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<Spinner />}
+                    title="No seller took this order"
+                    subtitle="It's being cancelled automatically. You haven't been charged and don't need to pay anything for it."
+                    variant="warning"
+                  />
+                  <button
+                    style={{ ...S.secondaryBtn, width: "100%", height: 40, opacity: isCancelling ? 0.6 : 1, cursor: isCancelling ? "wait" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+                    onClick={handleCancelConfirm}
+                    disabled={isCancelling}
+                  >
+                    {isCancelling && <Spinner size={14} />}
+                    Cancel it now
+                  </button>
+                  {state.error && (
+                    <p role="alert" style={{ ...S.faint, color: color.danger, margin: "8px 0 0" }}>{state.error}</p>
+                  )}
+                </div>
               )}
 
               {state.phase === "accepted" && (
@@ -1089,7 +1172,7 @@ export function Checkout(props: CheckoutProps) {
                         <p style={{ ...S.muted, margin: "6px 0 8px", lineHeight: 1.45 }}>
                           This order can no longer be confirmed on-chain. Contact support with the order number below and it'll be resolved.
                         </p>
-                        <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id")} />
+                        <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
                       </div>
                     )}
 
@@ -1182,8 +1265,29 @@ export function Checkout(props: CheckoutProps) {
                 </div>
               )}
 
-              {state.phase === "paid" && (
-                <CenterStatus icon={<Spinner />} title="Verifying your payment" subtitle="Confirming receipt. Usually under a minute." />
+              {state.phase === "paid" && !paidWindowClosed && (
+                <CenterStatus
+                  icon={<Spinner />}
+                  title="Verifying your payment"
+                  subtitle={paidDeadline !== null
+                    ? `The seller has ${formatCountdown(paidRemaining)} to confirm they received ${fiatDisplay ? `${state.currency} ${fiatDisplay}` : "your payment"}. Keep this page open.`
+                    : "Waiting for the seller to confirm they received it."}
+                />
+              )}
+
+              {/* The seller's window ran out; the protocol's keeper cancels
+                  the order shortly and the poll moves to the cancelled screen. */}
+              {state.phase === "paid" && paidWindowClosed && (
+                <div style={{ textAlign: "center" }}>
+                  <CenterStatus
+                    icon={<Spinner />}
+                    title="Seller hasn't confirmed"
+                    subtitle="The time to confirm your payment has run out, so this order will be cancelled shortly. Don't send the money again."
+                    variant="warning"
+                  />
+                  <p style={{ ...S.muted, margin: "0 0 8px" }}>If you sent the money, contact support with this order number.</p>
+                  <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
+                </div>
               )}
 
               {state.phase === "completed" && (
@@ -1205,7 +1309,26 @@ export function Checkout(props: CheckoutProps) {
 
               {state.phase === "cancelled" && (
                 <div style={{ textAlign: "center" }}>
-                  <CenterStatus icon={<XIcon />} title="Order cancelled" subtitle="You were not charged." variant="danger" />
+                  {state.cancelReason === "payment-unconfirmed" ? (
+                    <CenterStatus
+                      icon={<XIcon />}
+                      title="Payment not confirmed"
+                      subtitle="This order was cancelled before the seller confirmed your payment, so no USDC was sent. If you sent the money, don't send it again: contact support with the order number below."
+                      variant="danger"
+                    />
+                  ) : state.cancelReason === "after-accept" ? (
+                    <CenterStatus
+                      icon={<XIcon />}
+                      title="Order cancelled"
+                      subtitle="This order was cancelled before a payment was confirmed. If you already sent the money, don't send it again: contact support with the order number below."
+                      variant="danger"
+                    />
+                  ) : (
+                    <CenterStatus icon={<XIcon />} title="Order cancelled" subtitle="You were not charged." variant="danger" />
+                  )}
+                  {cancelledAfterPayDetails && (
+                    <CopyRow value={`Order #${state.orderId}`} copied={copied === "order-id"} onCopy={() => copy(String(state.orderId), "order-id", false)} />
+                  )}
                   {onClose && <button style={{ ...S.primaryBtn, marginTop: 8 }} onClick={onClose}>Done</button>}
                 </div>
               )}
@@ -1235,6 +1358,6 @@ export function Checkout(props: CheckoutProps) {
     </div>
   );
 
-  if (mode === "modal") return <Modal open={open} onClose={onClose} themeStyle={themeStyle}>{content}</Modal>;
+  if (mode === "modal") return <Modal open={open} onClose={closeWidget ?? onClose} themeStyle={themeStyle}>{content}</Modal>;
   return <div style={{ ...S.card, overflow: "hidden" }}>{content}</div>;
 }
