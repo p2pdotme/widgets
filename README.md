@@ -1,5 +1,7 @@
 # @p2p-foundation/widgets
 
+> **Building something?** Start at [p2pkit.com](https://p2pkit.com). It shows the four ways to integrate, and whether you need your own contract at all. Questions: info@p2pkit.com
+
 [![npm version](https://img.shields.io/npm/v/@p2p-foundation/widgets.svg)](https://www.npmjs.com/package/@p2p-foundation/widgets)
 [![npm downloads](https://img.shields.io/npm/dm/@p2p-foundation/widgets.svg)](https://www.npmjs.com/package/@p2p-foundation/widgets)
 [![bundle size](https://img.shields.io/bundlephobia/minzip/@p2p-foundation/widgets)](https://bundlephobia.com/package/@p2p-foundation/widgets)
